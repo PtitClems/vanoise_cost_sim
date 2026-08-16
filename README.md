@@ -1,2 +1,2 @@
 # Vanoise-cost-Sim
-Simulation under a Markov Chain of the Vanboise Express' revenues 
+Simulation under a Markov Chain of the Vanoise Express' revenues 
