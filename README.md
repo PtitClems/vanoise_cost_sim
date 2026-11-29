@@ -37,11 +37,6 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## Deploy on Streamlit Community Cloud
-
-1. Push this folder to a GitHub repository.
-2. On [share.streamlit.io](https://share.streamlit.io), create an app from the repository and set the main file to `app.py`.
-
 ## Files
 
 - `app.py`: the Streamlit interface (rules, parameters, results and charts).
