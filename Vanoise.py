@@ -1,4 +1,5 @@
 import bisect
+import heapq
 import pandas as pd
 import numpy as np
 import seaborn as sns
@@ -22,7 +23,10 @@ class Params:
                  malfunction_args: Optional[Dict[str, float]] = None,
                  seed: Optional[int] = None,
                  max_wait: Optional[float] = None, # Only used by the '..._and_time' disciplines: max time (hours) the lift waits for a full queue before leaving anyway
-                 queue_station: str = 'la_Plagne'): # Only used by the 'Queue_max_station...' disciplines: the station whose queue decides the departure
+                 queue_station: str = 'la_Plagne', # Only used by the 'Queue_max_station...' disciplines: the station whose queue decides the departure
+                 return_trips: bool = False, # If True, every skier carried to the other station comes back later the same day
+                 stay_mean: float = 3.0, # Return trips only: average time (hours) a skier spends on the other side before coming back
+                 return_margin: float = 0.5): # Return trips only: skiers are back at the station at least this long (hours) before closing
 
         self.n = n
         self.lamb = lamb
@@ -36,7 +40,14 @@ class Params:
         self.seed = seed
         self.max_wait = max_wait
         self.queue_station = queue_station
+        self.return_trips = return_trips
+        self.stay_mean = stay_mean
+        self.return_margin = return_margin
 
+        if return_trips and stay_mean <= 0:
+            raise ValueError(f"stay_mean must be positive, got stay_mean={stay_mean}.")
+        if return_trips and return_margin < 0:
+            raise ValueError(f"return_margin cannot be negative, got return_margin={return_margin}.")
         if mu <= 0:
             raise ValueError(f"Service duration must be positive, got mu={mu}.")
         if lamb <= 0:
@@ -54,21 +65,30 @@ class Customer:
                  arrival_time: float,
                  waiting_time_queue: float = 0.0,
                  service_time: float = 0.0,
-                 service_end: float = 0.0):
+                 service_end: float = 0.0,
+                 trip: str = 'outbound', # 'outbound' for a new skier, 'return' for a skier coming back from the other station
+                 origin: str = '', # Station where the skier started the day
+                 cust_id: int = 0): # Number of the skier at their origin station: (origin, cust_id) identifies a skier across both trips
 
         self.arrival_time = arrival_time
         self.waiting_time_queue = waiting_time_queue
         self.service_time =  service_time
         self.service_end = service_end
+        self.trip = trip
+        self.origin = origin
+        self.cust_id = cust_id
 
 class Simulator:
     def __init__(self, params: Params, station_nb: int = 2):
       
-        seeds = np.random.SeedSequence(params.seed).spawn(station_nb + 1)
-        
+        seeds = np.random.SeedSequence(params.seed).spawn(2 * station_nb + 1) # Children 0..station_nb are the same as before; the extra ones drive return trips
+        names = [STATIONS[k] if k < len(STATIONS) else f'station_{k}' for k in range(station_nb)]
+
         self.parameters = params
         self.station_nb = station_nb
-        self.stations: List[Station] = [Station(params, np.random.default_rng(s)) for s in seeds[1:]] #Creates a list containing the stations. each station has its own independant generator for arrivals
+        #Creates a list containing the stations. Each station has its own independent generator for arrivals, and another one for how long its visitors stay,
+        #so the stream of new skiers is identical across queuing disciplines for a given seed (fairer comparison)
+        self.stations: List[Station] = [Station(params, np.random.default_rng(seeds[1 + k]), names[k], np.random.default_rng(seeds[1 + station_nb + k])) for k in range(station_nb)]
         self.delayed: bool = False # Used to check whether the lift is delayed or not 
         self.logs: List[dict] = []  # Keep a log of all events to see what has happened for debugging
         self.cust_record: List[dict] = [] #Keep a record for each customer
@@ -112,7 +132,18 @@ class Simulator:
         'delayed': True,
         'delay_source': 'windy'
       })
-    
+
+    def depart(self, service_start, la_Plagne, les_Arcs): # Both cabins leave at service_start and reach the other station mu hours later
+      self.delayed = False
+      for station in (la_Plagne, les_Arcs):
+        station.new_service(service_start)
+      la_Plagne.total_entry += les_Arcs.end_service(service_start)
+      les_Arcs.total_entry += la_Plagne.end_service(service_start)
+      if self.parameters.return_trips: # Skiers who just crossed will come back later the same day
+        arrival = service_start + self.parameters.mu
+        les_Arcs.receive(la_Plagne.delivered, arrival)
+        la_Plagne.receive(les_Arcs.delivered, arrival)
+
     def run_vanoise(self, malfunction_df, columns_dict, average = True, queuing_discipline = 'Time'): #Case studied here, where there are 2 stations and 2 lifts going back and forth, leaving and arriving at the same time (same service starting and end time for both lifts)
       
         if self.parameters.n != 1:
@@ -142,11 +173,7 @@ class Simulator:
             #Possibility to add other sources of delay here, with the addition of a 'elif' statement and a new df as a slice of the malfunction_df
             
             else:
-              self.delayed = False
-              for station in (la_Plagne, les_Arcs):
-                station.new_service(service_start)
-              la_Plagne.total_entry += les_Arcs.end_service(service_start)
-              les_Arcs.total_entry += la_Plagne.end_service(service_start)
+              self.depart(service_start, la_Plagne, les_Arcs)
               service_start += self.parameters.mu
 
       # Queue length-based queuing dicsipline  --------------------------------------
@@ -189,17 +216,17 @@ class Simulator:
               min_service_start = min(wind.loc[wind.time > self.now].time.iloc[0], self.parameters.time_max +1)
             
             else:
-              self.delayed = False
-              for station in (la_Plagne, les_Arcs):
-                station.new_service(service_start)
-              la_Plagne.total_entry += les_Arcs.end_service(service_start)
-              les_Arcs.total_entry += la_Plagne.end_service(service_start)
+              self.depart(service_start, la_Plagne, les_Arcs)
               service_start += self.parameters.mu
               min_service_start = service_start
-        
+
         else:
           raise ValueError(f'Queuing discipline entered: {queuing_discipline} did not match the queuing disciplines proposed in the Vanoise Express simulation function. Queuing disciplines available: {QUEUING_DISCIPLINES}')
-        
+
+        for station in (la_Plagne, les_Arcs): # Record every skier who reached a station before closing, including those still waiting after the last departure
+          while station.now < self.parameters.time_max:
+            station.run_arrival_custom()
+
         logs = pd.DataFrame(self.logs).assign(station= 'all')
         la_Plagne_logs = pd.DataFrame(la_Plagne.logs).assign(station= 'la_Plagne')
         les_Arcs_logs = pd.DataFrame(les_Arcs.logs).assign(station= 'les_Arcs')
@@ -209,7 +236,7 @@ class Simulator:
         self.cust_record = pd.concat([la_Plagne_cust_record, les_Arcs_cust_record], ignore_index=True).sort_values(by='arrival_time').reset_index(drop=True)
         
         cust_serviced_total = la_Plagne.cust_serviced_total + les_Arcs.cust_serviced_total
-        unserved_customers = (self.cust_record.service_ends == 0).sum()
+        unserved_customers = ((self.cust_record.service_ends == 0) & (self.cust_record.arrival_time <= self.parameters.time_max)).sum() # Skiers generated after closing are not counted
         cust_record = self.cust_record.loc[self.cust_record.service_ends > 0]
         
         if average:
@@ -232,8 +259,9 @@ class Simulator:
         return logs, cust_record
       
 class Station:
-    def __init__(self, params: Params, rng: np.random.Generator):
+    def __init__(self, params: Params, rng: np.random.Generator, name: str = '', stay_rng: Optional[np.random.Generator] = None):
         self.parameters = params
+        self.name = name
         self.l = 0  # Current number of users in the system
         self.l_service = 0  # Current number of serviced users
         self.l_queue = 0  # Current number of waiting users
@@ -247,43 +275,85 @@ class Station:
         self.first_last_customer = 0
         self.cutoff = 0
         self.total_entry = 0 # Total number of arrivals for the station, used to check, in the case of nb_stations > 2, how many customers specifically arrived at this station
-    
-    def run_arrival(self):
-      
+        self.stay_rng = stay_rng if stay_rng is not None else rng # Draws how long visitors stay before coming back
+        self.returns: List[tuple] = [] # Heap of (time, origin, cust_id): skiers who crossed to this station and will queue here to go back
+        self.delivered: List[tuple] = [] # (origin, cust_id) of the new skiers carried away by the last departure from this station
+        self.new_total = 0 # Number of new skiers (not returning ones) generated so far
+        self.last_new_time = self.now # Arrival time of the last new skier
+        self.next_new = self.run_arrival() # Arrival time of the next new skier
+
+    def run_arrival(self): # Arrival time of the next new skier (Poisson arrivals, faster during peak hours)
+
         lamb = self.parameters.lamb
-        if self.parameters.peak_hours is not None and self.parameters.peak_lamb is not None: # Check if peak hour parameters have been indicated 
-            for (start, end) in self.parameters.peak_hours: # Take the range of peak hours and check whether the current time falls during the peak hours. If so, then the value of lambda is change to that of peak_hours 
-                if start <= self.now < end: 
+        if self.parameters.peak_hours is not None and self.parameters.peak_lamb is not None: # Check if peak hour parameters have been indicated
+            for (start, end) in self.parameters.peak_hours: # Take the range of peak hours and check whether the current time falls during the peak hours. If so, then the value of lambda is change to that of peak_hours
+                if start <= self.last_new_time < end:
                     lamb = self.parameters.peak_lamb
                     break
-                
-        self.now = self.rng.exponential(1.0/ lamb) + self.now
-        
-        return self.now # Return the arrival time of the next customer under a Poisson Law
 
-    def run_arrival_custom(self):
-      
-        self.l_queue += 1 # Add one customer to the queue (idx is not defined here; the off-by-one is corrected in the Service_start log, see new_service)
-        self.l = self.l_queue + self.l_service #Total number of customers in the system is updated to the sum of customers in the queue and in the lift
-        
-        cust = Customer(arrival_time = self.run_arrival())
-        self.cust_total += 1
+        self.last_new_time = self.rng.exponential(1.0/ lamb) + self.last_new_time
+
+        return self.last_new_time # Return the arrival time of the next customer under a Poisson Law
+
+    def run_arrival_custom(self): # Generate the next skier reaching this station: a new skier or one coming back, whichever comes first
+
+        if self.returns and self.returns[0][0] < self.next_new:
+            t, origin, cust_id = heapq.heappop(self.returns)
+            cust = Customer(arrival_time = t, trip = 'return', origin = origin, cust_id = cust_id)
+        else:
+            cust = Customer(arrival_time = self.next_new, trip = 'outbound', origin = self.name, cust_id = self.new_total)
+            self.new_total += 1
+            self.next_new = self.run_arrival()
+
+        self.now = cust.arrival_time
         self.last_arrival_time = cust.arrival_time
-        
+        self.add_customer(cust)
+
+    def add_customer(self, cust: Customer, insert: bool = False): # Add a skier to the queue. insert=True places them at their arrival time among skiers already generated
+
+        self.l_queue += 1 # Add one customer to the queue (the off-by-one for skiers generated past a departure is corrected in the Service_start log, see new_service)
+        self.l = self.l_queue + self.l_service #Total number of customers in the system is updated to the sum of customers in the queue and in the lift
+        self.cust_total += 1
+
         self.logs.append({
-            'time': self.now,
+            'time': cust.arrival_time,
             'event': 'Arrival',
             'l': self.l,
             'l_queue': self.l_queue,
             'l_service': self.l_service,
         })
-        
-        self.cust_record.append({
+
+        record = {
             'arrival_time': cust.arrival_time,
             'waiting_time_queue': cust.waiting_time_queue,
             'service_time': cust.service_time,
-            'service_ends': cust.service_end
-        })
+            'service_ends': cust.service_end,
+            'trip': cust.trip,
+            'origin': cust.origin,
+            'cust_id': cust.cust_id,
+        }
+        if insert: # Keeps cust_record sorted by arrival time, which new_service relies on
+            self.cust_record.insert(bisect.bisect_right(self.cust_record, cust.arrival_time, lo= self.first_last_customer, key= lambda d: d['arrival_time']), record)
+        else:
+            self.cust_record.append(record)
+
+    def receive(self, skiers, arrival_time): # Schedule the way back of skiers who just arrived at this station from the other one
+
+        if not skiers:
+            return
+        latest = self.parameters.time_max - self.parameters.return_margin # Skiers want to be back at the station by this time
+        window = max(0.0, latest - arrival_time)
+        m = self.parameters.stay_mean
+        u = self.stay_rng.random(len(skiers))
+        # Exponential stay of mean m, truncated to [0, window] so that every skier is back before the latest return time (inverse CDF)
+        stays = -m * np.log1p(-u * (1 - np.exp(-window / m))) if window > 0 else np.zeros(len(skiers))
+
+        for (origin, cust_id), stay in zip(skiers, stays):
+            t = arrival_time + float(stay)
+            if t <= self.now: # Skiers at this station were already generated past t: insert this one at the right place
+                self.add_customer(Customer(arrival_time = t, trip = 'return', origin = origin, cust_id = cust_id), insert = True)
+            else:
+                heapq.heappush(self.returns, (t, origin, cust_id))
 
     def new_service(self, service_time): # Add a Log of the service time 
 
@@ -309,12 +379,15 @@ class Station:
             'delay_source': None
             }) 
 
-    def end_service(self, service_time): # Add a log of service end 
+    def end_service(self, service_time): # Add a log of service end
 
+        self.delivered = []
         for ind in range(self.first_last_customer, self.cutoff):
           self.cust_record[ind]['service_ends'] = self.cust_record[ind]['service_time'] + self.parameters.mu
           self.cust_record[ind]['waiting_time'] = self.cust_record[ind]['waiting_time_queue'] + self.parameters.mu # Includes the trip: this is time in system (W), not queue waiting time (Wq)
-        
+          if self.cust_record[ind]['trip'] == 'outbound': # Only new skiers have to come back; returning skiers are home
+            self.delivered.append((self.cust_record[ind]['origin'], self.cust_record[ind]['cust_id']))
+
         self.logs.append({
             'time': service_time + self.parameters.mu,
             'event': 'Service_end',
@@ -334,6 +407,23 @@ class Station:
         return arrivals
     
 # --------------------- END OF CLASS DEFINITIONS ---------------------------
+
+def daily_economics(departures, delays, round_trips, stranded = 0, fixed_cost = 10_000.0, cost_per_cabin_trip = 300.0,
+                    cost_per_delay = 1_000.0, pass_price = 30.0, pass_days = 7, cost_per_stranded = 0.0, stations = 2):
+  """Revenue and costs for one day (works on numbers or on pandas Series).
+
+  - Each departure sends one cabin from each station, so it costs cost_per_cabin_trip * stations.
+  - Each wind delay costs cost_per_delay.
+  - Each skier who completes a round trip holds a pass_price pass valid pass_days days: we count pass_price / pass_days per day.
+  - Optionally, each skier stranded on the wrong side at closing costs cost_per_stranded (e.g. a taxi back).
+  """
+  revenue = round_trips * pass_price / pass_days
+  trip_cost = departures * stations * cost_per_cabin_trip
+  delay_cost = delays * cost_per_delay
+  stranded_cost = stranded * cost_per_stranded
+  total_cost = fixed_cost + trip_cost + delay_cost + stranded_cost
+  return {'Revenue': revenue, 'Fixed cost': fixed_cost, 'Cabin trip cost': trip_cost, 'Delay cost': delay_cost,
+          'Stranded skier cost': stranded_cost, 'Total cost': total_cost, 'Profit': revenue - total_cost}
 
 def run_loop(simulations, parameters, columns_dict, rule = 'Time', average= True):
   
@@ -387,7 +477,8 @@ if __name__ == "__main__":
                 'mu':0.0834, #Fixed service duration
                 'peak_lamb': 1500, #The time-weighted average of peak lambda and normal lambda is 1000 (factual arrival rate)
                 'peak_hours': [(9.5, 10.5), (13, 14), (16, 17)], #Peak hours are designated based on pragmatic estimates
-                'malfunction_args':{'alpha': 0.1, 'beta': 0.8883}, #Mean calm and windy weather rates if weather is calm/windy respectively
+                'malfunction_args':{'alpha': 1 / 597, 'beta': 1 / 3}, #Wind 0.5% of the time, 3h per episode on average: calm spells last 597h on average
+                'return_trips': True, #Every skier who crosses comes back later the same day
                 'seed': 41}
   columns_dict = {'logs': {'to_count': 'event', 'to_average': ['l', 'l_queue', 'l_service']}, #This is more relevant under a Time-based queuing simulation
                   'cust_record':{'to_average': ['arrival_time', 'waiting_time_queue', 'waiting_time', 'service_time', 'service_ends']}} #Some measures such as the service time, end of service and arrival time are averaged for debugging purposes
