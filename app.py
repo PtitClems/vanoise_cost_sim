@@ -57,7 +57,6 @@ STANDARD = {
     'lamb': 700, 'peak_lamb': 1500, 'n_peaks': 3,
     'peak_0': (time(9, 30), time(10, 30)), 'peak_1': (time(13, 0), time(14, 0)),
     'peak_2': (time(16, 0), time(17, 0)), 'peak_3': (time(11, 0), time(12, 0)),
-    'stay_h': 3.0, 'return_margin_min': 30,
     'wind_share_pct': 0.5, 'wind_duration_h': 3.0,
     'fixed_cost': 10_000, 'cabin_trip_cost': 300, 'delay_cost': 1_000,
     'pass_price': 30.0, 'pass_days': 7, 'stranded_cost': 0,
@@ -133,8 +132,12 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
         served = cust.loc[cust.service_ends > 0]
         departures = logs.loc[logs.event == 'Service_start']
         wait_min = served.waiting_time_queue * 60
-        outbound_served = int(served.trip.eq('outbound').sum())
         round_trips = int(served.trip.eq('return').sum())
+        latest_trip = (
+            served.sort_values('service_time')
+            .drop_duplicates(['origin', 'cust_id'], keep='last')
+        )
+        stranded_count = int(latest_trip.trip.eq('outbound').sum())
 
         # Wind periods during opening hours
         w_end = wind.time.shift(-1).fillna(time_max).clip(time_min, time_max)
@@ -183,7 +186,7 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
             'Share waiting over 15 min': (wait_min > 15).mean(),
             'Trips carried': len(served),
             'Round trips': round_trips,
-            'Stranded': outbound_served - round_trips,  # Crossed but could not come back before closing
+            'Stranded': stranded_count,
             'Never carried': int((cust.trip.eq('outbound') & cust.service_ends.eq(0)).sum()),
             'Departures': int((departures.station == 'la_Plagne').sum()),  # Both cabins leave together: count one station
             'Average cabin fill': departures.l_service.mean() / seats,
@@ -413,8 +416,8 @@ with st.expander("How the simulation works"):
     st.markdown(
         "- **Skiers arrive at random** at each station, at a steady average rate that rises during peak hours.\n"
         "- **Both cabins always leave together**, one from each station. The *departure rule* decides when.\n"
-        "- **Everyone has to come back.** A skier who crosses spends some time on the other side, then queues to go home. "
-        "Skiers aim to be back at the station a little before closing. Those still on the wrong side when the lift closes are **stranded**.\n"
+        "- **Skiers make random trips.** A skier spends a random amount of time on the other side, may cross several times, and then queues to go home. "
+        "During the final hour before closing, the lift serves only skiers already on the other side. Those still across at closing are **stranded**.\n"
         "- **Wind stops the lift.** While it is windy no cabin leaves, and queues build up.\n"
         "- **Profit and costs:** the lift costs a fixed amount per day, plus a cost for each cabin trip and for each wind stop. "
         "Each skier who goes **and** comes back holds a weekly pass, so a share of its price (price ÷ days covered) counts as revenue for the day.\n"
@@ -469,8 +472,8 @@ if mode == 'Standard':
             f"**{s['lamb']:,} new skiers per hour** arrive at each station outside peak hours.",
             f"**{s['peak_lamb']:,} per hour** during peak hours: {peaks_txt}."]),
         ("🔁 Return trips", [
-            f"Every skier who crosses comes back. They spend **{s['stay_h']:g} hours** on the other side on average.",
-            f"They aim to be back at the station **{s['return_margin_min']} minutes before closing**."]),
+            "Each skier spends a random amount of time on the other side and may make multiple trips.",
+            "During the final hour before closing, only skiers already on the other side take the lift back."]),
         ("🌬️ Wind", [
             f"Wind stops the lift **{s['wind_share_pct']:g}% of the time**, for **{s['wind_duration_h']:g} hours** per episode on average.",
             "So most days have no wind at all, and a windy day is costly."]),
@@ -512,13 +515,8 @@ else:
             peak_cols[i].slider(f"Peak period {i + 1}", min_value=time(6, 0), max_value=time(21, 0), step=timedelta(minutes=15),
                                 format="HH:mm", key=f'peak_{i}')
     with t_ret:
-        st.caption("Every skier who crosses has to come back to their own station the same day.")
-        c1, c2 = st.columns(2)
-        c1.number_input("Average time on the other side (hours)", min_value=0.25, max_value=12.0, step=0.25, key='stay_h',
-                        help="How long skiers spend on the other side before queueing to come back. Late arrivals stay shorter, "
-                             "so that everyone aims to be back before the time set on the right.")
-        c2.number_input("Skiers aim to be back this long before closing (minutes)", min_value=0, max_value=240, step=5, key='return_margin_min',
-                        help="Nobody plans to come back later than this. Skiers who cross after that time turn back straight away.")
+        st.caption("Skiers spend random durations at the other station and may make more than one round trip.")
+        st.info("From 1 hour before closing, the lift carries only skiers already on the other side who are returning home.")
     with t_wind:
         st.caption("While it is windy the lift is stopped: no cabin leaves, and the queues build up.")
         c1, c2 = st.columns(2)
@@ -574,7 +572,7 @@ params = {
     'peak_hours': peaks or None, 'peak_lamb': float(src['peak_lamb']) if peaks else None,
     'malfunction_args': wind_rates(src['wind_share_pct'], src['wind_duration_h']) if src['wind_share_pct'] > 0 else None,
     'max_wait': st.session_state['max_wait_min'] / 60, 'queue_station': st.session_state['queue_station'],
-    'return_trips': True, 'stay_mean': float(src['stay_h']), 'return_margin': src['return_margin_min'] / 60,
+    'return_trips': True, 'closing_return_window': 1.0,
 }
 economics = {
     'fixed_cost': float(src['fixed_cost']), 'cost_per_cabin_trip': float(src['cabin_trip_cost']), 'cost_per_delay': float(src['delay_cost']),
