@@ -1,5 +1,4 @@
 import bisect
-import heapq
 import pandas as pd
 import numpy as np
 import seaborn as sns
@@ -223,11 +222,13 @@ class Simulator:
           while station.now < self.parameters.time_max:
             station.run_arrival_custom(self.parameters.time_max)
 
-        logs = pd.DataFrame(self.logs).assign(station= 'all')
-        la_Plagne_logs = pd.DataFrame(la_Plagne.logs).assign(station= 'la_Plagne')
-        les_Arcs_logs = pd.DataFrame(les_Arcs.logs).assign(station= 'les_Arcs')
-        la_Plagne_cust_record = pd.DataFrame(la_Plagne.cust_record).assign(station= 'la_Plagne')
-        les_Arcs_cust_record = pd.DataFrame(les_Arcs.cust_record).assign(station= 'les_Arcs')
+        log_columns = ['time', 'event', 'l', 'l_queue', 'l_service', 'delayed', 'delay_source']
+        customer_columns = ['arrival_time', 'waiting_time_queue', 'service_time', 'service_ends', 'trip', 'origin', 'cust_id']
+        logs = pd.DataFrame(self.logs, columns=log_columns).assign(station='all')
+        la_Plagne_logs = pd.DataFrame(la_Plagne.logs, columns=log_columns).assign(station='la_Plagne')
+        les_Arcs_logs = pd.DataFrame(les_Arcs.logs, columns=log_columns).assign(station='les_Arcs')
+        la_Plagne_cust_record = pd.DataFrame(la_Plagne.cust_record, columns=customer_columns).assign(station='la_Plagne')
+        les_Arcs_cust_record = pd.DataFrame(les_Arcs.cust_record, columns=customer_columns).assign(station='les_Arcs')
         self.logs = pd.concat([logs, la_Plagne_logs, les_Arcs_logs], ignore_index=True).sort_values(by='time').reset_index(drop=True)
         self.cust_record = pd.concat([la_Plagne_cust_record, les_Arcs_cust_record], ignore_index=True).sort_values(by='arrival_time').reset_index(drop=True)
         
@@ -272,7 +273,7 @@ class Station:
         self.cutoff = 0
         self.total_entry = 0 # Total number of arrivals for the station, used to check, in the case of nb_stations > 2, how many customers specifically arrived at this station
         self.stay_rng = stay_rng if stay_rng is not None else rng # Draws how long visitors stay before coming back
-        self.returns: List[tuple] = [] # Heap of (time, trip, origin, cust_id): scheduled skier trips
+        self.returns: List[tuple] = [] # Time-sorted scheduled trips: (time, trip, origin, cust_id)
         self.delivered: List[tuple] = [] # (origin, cust_id) of the new skiers carried away by the last departure from this station
         self.new_total = 0 # Number of new skiers (not returning ones) generated so far
         self.last_new_time = self.now # Arrival time of the last new skier
@@ -293,33 +294,19 @@ class Station:
 
     def run_arrival_custom(self, target_time=None): # Generate the next skier reaching this station: a new skier or one coming back, whichever comes first
         closing_boundary = self.parameters.time_max - self.parameters.closing_return_window
-        if target_time is not None and target_time >= closing_boundary:
-            if self.returns:
-                t, trip, origin, cust_id = heapq.heappop(self.returns)
-                if trip == 'outbound':
-                    self.now = min(target_time, closing_boundary)
-                    return
-                if t <= target_time:
-                    cust = Customer(arrival_time=t, trip='return', origin=origin, cust_id=cust_id)
-                    self.now = t
-                    self.last_arrival_time = t
-                    self.add_customer(cust)
-                    return
-                heapq.heappush(self.returns, (t, trip, origin, cust_id))
+        return_time = self.returns[0][0] if self.returns else float('inf')
+        if target_time is not None and min(return_time, self.next_new) > target_time:
             self.now = target_time
             return
-        if self.returns and self.returns[0][0] < self.next_new:
-            t, trip, origin, cust_id = heapq.heappop(self.returns)
-            if t >= closing_boundary and trip == 'outbound':
-                self.now = closing_boundary
+        if self.returns and return_time < self.next_new:
+            t, trip, origin, cust_id = self.returns.pop(0)
+            if self.parameters.return_trips and trip == 'outbound' and t >= closing_boundary:
+                self.now = target_time if target_time is not None else closing_boundary
                 return
             cust = Customer(arrival_time = t, trip = trip, origin = origin, cust_id = cust_id)
-        elif self.parameters.return_trips and self.now >= closing_boundary:
-            self.now = closing_boundary
-            return
         else:
-            if self.next_new >= closing_boundary:
-                self.now = closing_boundary
+            if self.parameters.return_trips and self.next_new >= closing_boundary:
+                self.now = target_time if target_time is not None else closing_boundary
                 return
             cust = Customer(arrival_time = self.next_new, trip = 'outbound', origin = self.name, cust_id = self.new_total)
             self.new_total += 1
@@ -375,14 +362,14 @@ class Station:
             if trip == 'outbound':
                 t = arrival_time + float(stays[i])
                 if t < closing_boundary:
-                    heapq.heappush(self.returns, (t, 'return', origin, cust_id))
+                    bisect.insort(self.returns, (t, 'return', origin, cust_id))
             elif trip == 'return':
                 dwell_window = max(0.0, closing_boundary - arrival_time)
                 dwell = float(self.stay_rng.exponential(0.5))
                 dwell = min(dwell, dwell_window)
                 t = arrival_time + dwell
                 if t < closing_boundary:
-                    heapq.heappush(self.returns, (t, 'outbound', origin, cust_id))
+                    bisect.insort(self.returns, (t, 'outbound', origin, cust_id))
 
     def new_service(self, service_time): # Add a Log of the service time
 
