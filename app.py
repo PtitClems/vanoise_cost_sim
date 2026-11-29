@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from Vanoise_v2 import QUEUING_DISCIPLINES, STATIONS, Params, Simulator
+from Vanoise import QUEUING_DISCIPLINES, STATIONS, Params, Simulator
 
 st.set_page_config(page_title="Vanoise Express simulator", page_icon="🚡", layout="wide")
 
