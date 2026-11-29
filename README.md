@@ -1,4 +1,4 @@
-# Vanoise Express simulator
+# Vanoise Express simulator - https://vanoisecostsim.streamlit.app/
 
 A Streamlit app that simulates whole ski days at the Vanoise Express, the cable car linking La Plagne and Les Arcs, to compare **departure rules** on three things:
 
