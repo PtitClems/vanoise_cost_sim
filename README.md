@@ -10,7 +10,7 @@ A Streamlit app that simulates whole ski days at the Vanoise Express, the cable 
 
 - Skiers arrive at random at each station (Poisson arrivals), faster during peak hours.
 - Two cabins leave at the same time, one from each station. The departure rule decides when.
-- **Every skier who crosses comes back.** They spend some time on the other side (3 h on average as standard) and aim to be back 30 min before closing. Skiers still on the wrong side at closing are counted as *stranded*.
+- **Skiers make random trips.** They spend a random amount of time on the other side and may cross several times. During the final hour before closing, the lift serves only skiers already on the other side who are returning home. Skiers still across at closing are counted as *stranded*.
 - **Wind** stops the lift: 0.5% of the time, 3 h per episode on average as standard.
 - **Profit and costs (standard values):**
   - Costs: 10,000 € per day, plus 300 € per cabin trip (600 € per departure, one cabin from each station), plus 1,000 € per wind stop.
