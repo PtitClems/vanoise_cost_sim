@@ -1,0 +1,6 @@
+streamlit>=1.50
+pandas>=2.0
+numpy>=1.26
+altair>=5.0
+matplotlib>=3.8
+seaborn>=0.13

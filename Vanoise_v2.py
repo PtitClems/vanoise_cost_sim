@@ -1,8 +1,13 @@
 import bisect
 import pandas as pd
 import numpy as np
+import seaborn as sns
+from pandas.api.types import is_numeric_dtype, is_bool_dtype
 from matplotlib import pyplot as plt
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+
+QUEUING_DISCIPLINES = ['Time', 'Queue_max', 'Queue_max_and_time', 'Queue_max_station', 'Queue_max_station_and_time']
+STATIONS = ['la_Plagne', 'les_Arcs']
 
 class Params:
     def __init__(self,
@@ -12,10 +17,12 @@ class Params:
                  mu: float = 0.0,  # service duration per lift/hour
                  time_max: float = 17.0,
                  time_min: float = 9.0,
-                 peak_hours: Optional[List[int]] = None,
-                 peak_lamb: float = 0.0,
-                 malfunction_args: Optional[Dict[str, float]] = {},
-                 seed: Optional[int] = None):
+                 peak_hours: Optional[List[Tuple[float, float]]] = None,
+                 peak_lamb: Optional[float] = None,
+                 malfunction_args: Optional[Dict[str, float]] = None,
+                 seed: Optional[int] = None,
+                 max_wait: Optional[float] = None, # Only used by the '..._and_time' disciplines: max time (hours) the lift waits for a full queue before leaving anyway
+                 queue_station: str = 'la_Plagne'): # Only used by the 'Queue_max_station...' disciplines: the station whose queue decides the departure
 
         self.n = n
         self.lamb = lamb
@@ -25,8 +32,21 @@ class Params:
         self.time_min = time_min
         self.peak_hours = peak_hours
         self.peak_lamb = peak_lamb 
-        self.malfunction_args = malfunction_args
+        self.malfunction_args = malfunction_args if malfunction_args is not None else {} # Avoids a mutable default shared between instances
         self.seed = seed
+        self.max_wait = max_wait
+        self.queue_station = queue_station
+
+        if mu <= 0:
+            raise ValueError(f"Service duration must be positive, got mu={mu}.")
+        if lamb <= 0:
+            raise ValueError(f"Arrival rate must be positive, got lamb={lamb}.")
+        if peak_hours is not None and peak_lamb is None:
+            raise ValueError("peak_hours was given without peak_lamb.")
+        if max_wait is not None and max_wait <= 0:
+            raise ValueError(f"max_wait must be positive, got max_wait={max_wait}.")
+        if queue_station not in STATIONS:
+            raise ValueError(f"queue_station must be one of {STATIONS}, got queue_station={queue_station}.")
 
 
 class Customer:
@@ -53,19 +73,21 @@ class Simulator:
         self.logs: List[dict] = []  # Keep a log of all events to see what has happened for debugging
         self.cust_record: List[dict] = [] #Keep a record for each customer
         self.now = params.time_min -0.25 # Customers are expected to arrive 15 minutes before the beginning of the lift's service
-        self.last_arrival_time = self.now
         self.rng = np.random.default_rng(seeds[0]) # Creates a generator of random floats between 0 and 1 (practical for debugging, used throughout the code). This generator will be used for random malfunctions in particular
         
-    def wind_malfunction(self): #Wind malfucntion function can be complemented by other malfunction functions with the addition of a merge before the call of run_all
-      
+    def wind_malfunction(self): #Wind malfunction function. Other malfunction sources can be added by merging their dataframes with this one before calling run_vanoise
+
+      if not self.parameters.malfunction_args: # No wind parameters given: the whole day is calm
+        return pd.DataFrame([{'time': self.parameters.time_min, 'delay': 'calm', 'delayed': False}])
+
       alpha = self.parameters.malfunction_args['alpha']
       beta = self.parameters.malfunction_args['beta']
       t_0 = self.parameters.time_min
       time_max = self.parameters.time_max
-      weather_now = 'calm'
+      weather_now = 'windy' if self.rng.random() < alpha / (alpha + beta) else 'calm' # Start in the long-run weather state instead of always calm: P(windy) = alpha / (alpha + beta)
       weather_rows = [{'time': t_0,
                       'delay': weather_now,
-                      'delayed': False}]
+                      'delayed': weather_now == 'windy'}]
 
       while t_0 <= time_max:
         t_1 = t_0 + self.rng.exponential(1.0/ alpha) if weather_now == 'calm' else t_0 + self.rng.exponential(1.0/ beta)
@@ -79,6 +101,18 @@ class Simulator:
       
       return df_weather
     
+    def wind_malfunction_record(self, wind, service_start, la_Plagne, les_Arcs):
+      self.delayed = True
+      self.logs.append({
+        'time': wind.loc[wind.time <= service_start].time.iloc[-1],
+        'event': 'Delay',
+        'l': la_Plagne.l + les_Arcs.l,
+        'l_queue': la_Plagne.l_queue + les_Arcs.l_queue,
+        'l_service': la_Plagne.l_service + les_Arcs.l_service,
+        'delayed': True,
+        'delay_source': 'windy'
+      })
+    
     def run_vanoise(self, malfunction_df, columns_dict, average = True, queuing_discipline = 'Time'): #Case studied here, where there are 2 stations and 2 lifts going back and forth, leaving and arriving at the same time (same service starting and end time for both lifts)
       
         if self.parameters.n != 1:
@@ -86,7 +120,7 @@ class Simulator:
         if self.station_nb != 2:
           raise ValueError(f"The Vanoise Express simulation has exactly 2 stations, got station_nb={self.station_nb}. \nA multiple station simulation has not been coded yet")
         
-        wind = malfunction_df.loc[(malfunction_df.delay == 'windy') | (malfunction_df.delay == 'calm')]
+        wind = malfunction_df # Only wind exists for now. Filter on malfunction_df.delay here once other delay sources are merged in
         la_Plagne = self.stations[0]
         les_Arcs = self.stations[1]
       
@@ -102,16 +136,7 @@ class Simulator:
             self.now = max(la_Plagne.now, les_Arcs.now)
             
             if wind.loc[wind.time <= service_start].delayed.iloc[-1]:
-              self.delayed = True
-              self.logs.append({
-                'time': wind.loc[wind.time <= service_start].time.iloc[-1],
-                'event': 'Delay',
-                'l': la_Plagne.l + les_Arcs.l,
-                'l_queue': la_Plagne.l_queue + les_Arcs.l_queue,
-                'l_service': la_Plagne.l_service + les_Arcs.l_service,
-                'delayed': True,
-                'delay_source': 'windy'
-              })
+              self.wind_malfunction_record(wind, service_start, la_Plagne, les_Arcs)
               service_start = wind.loc[wind.time > service_start].time.iloc[0] 
             
             #Possibility to add other sources of delay here, with the addition of a 'elif' statement and a new df as a slice of the malfunction_df
@@ -127,43 +152,40 @@ class Simulator:
       # Queue length-based queuing dicsipline  --------------------------------------
         elif queuing_discipline[:5] == 'Queue':
           min_service_start = self.parameters.time_min
-          
-          while min_service_start + self.parameters.mu < self.parameters.time_max:
+          time_max = self.parameters.time_max
+          seats = self.parameters.seats
+
+          while min_service_start < time_max: # Same closing rule as the Time discipline: no departure at or after time_max
+
+            # The '..._and_time' variants also leave once max_wait hours have passed since the lift was first able to leave
+            if queuing_discipline.endswith('_and_time'):
+              if self.parameters.max_wait is None:
+                raise ValueError(f"The '{queuing_discipline}' discipline requires max_wait to be set in Params.")
+              deadline = min(time_max, min_service_start + self.parameters.max_wait)
+            else:
+              deadline = time_max
 
             match queuing_discipline:
-              case 'Queue_max':
+              case 'Queue_max' | 'Queue_max_and_time': # Leave as soon as at least one of the two stations is full
                 for station in (la_Plagne, les_Arcs):
-                  while (station.now < self.parameters.time_max and station.l_queue < self.parameters.seats) or (station.now < min_service_start):
+                  while (station.now < deadline and station.l_queue < seats) or (station.now < min_service_start):
                     station.run_arrival_custom()
-                self.now = service_start = min(la_Plagne.now, les_Arcs.now)
-              case 'Queue_la_Plagne':
-                while (la_Plagne.now < self.parameters.time_max and la_Plagne.l_queue < self.parameters.seats)  or (la_Plagne.now < min_service_start):
-                    la_Plagne.run_arrival_custom()
-                while (les_Arcs.now < self.parameters.time_max and les_Arcs.now < la_Plagne.now) or (les_Arcs.now < min_service_start):
-                    les_Arcs.run_arrival_custom()
-                self.now = service_start = la_Plagne.now
-              case 'Queue_les_Arcs':
-                while (les_Arcs.now < self.parameters.time_max and les_Arcs.l_queue < self.parameters.seats) or (les_Arcs.now < min_service_start):
-                    les_Arcs.run_arrival_custom()
-                while (la_Plagne.now < self.parameters.time_max and la_Plagne.now < les_Arcs.now) or (la_Plagne.now < min_service_start):
-                    la_Plagne.run_arrival_custom()
-                self.now = service_start = les_Arcs.now
-              case 'Queue_avg':
-                for station in (la_Plagne, les_Arcs):
-                  while self.now < self.parameters.time_max and (les_Arcs.l_queue + la_Plagne.l_queue)/ 2 < self.parameters.seats:
-                    station.run_arrival_custom()
-            
+                self.now = service_start = min(la_Plagne.now, les_Arcs.now, deadline)
+              case 'Queue_max_station' | 'Queue_max_station_and_time': # Leave as soon as the chosen station is full
+                lead, other = (la_Plagne, les_Arcs) if self.parameters.queue_station == 'la_Plagne' else (les_Arcs, la_Plagne)
+                while (lead.now < deadline and lead.l_queue < seats) or (lead.now < min_service_start):
+                    lead.run_arrival_custom()
+                self.now = service_start = min(lead.now, deadline)
+                while other.now < service_start:
+                    other.run_arrival_custom()
+              case _:
+                raise ValueError(f'Unknown queuing discipline: {queuing_discipline}. Available: {QUEUING_DISCIPLINES}')
+
+            if service_start >= time_max: # The queue did not fill before closing: no more departures
+              break
+
             if wind.loc[wind.time <= service_start].delayed.iloc[-1]:
-              self.delayed = True
-              self.logs.append({
-                'time': wind.loc[wind.time <= service_start].time.iloc[-1],
-                'event': 'Delay',
-                'l': la_Plagne.l + les_Arcs.l,
-                'l_queue': la_Plagne.l_queue + les_Arcs.l_queue,
-                'l_service': la_Plagne.l_service + les_Arcs.l_service,
-                'delayed': True,
-                'delay_source': 'windy'
-              })
+              self.wind_malfunction_record(wind, service_start, la_Plagne, les_Arcs)
               min_service_start = min(wind.loc[wind.time > self.now].time.iloc[0], self.parameters.time_max +1)
             
             else:
@@ -175,17 +197,20 @@ class Simulator:
               service_start += self.parameters.mu
               min_service_start = service_start
         
+        else:
+          raise ValueError(f'Queuing discipline entered: {queuing_discipline} did not match the queuing disciplines proposed in the Vanoise Express simulation function. Queuing disciplines available: {QUEUING_DISCIPLINES}')
+        
+        logs = pd.DataFrame(self.logs).assign(station= 'all')
         la_Plagne_logs = pd.DataFrame(la_Plagne.logs).assign(station= 'la_Plagne')
         les_Arcs_logs = pd.DataFrame(les_Arcs.logs).assign(station= 'les_Arcs')
         la_Plagne_cust_record = pd.DataFrame(la_Plagne.cust_record).assign(station= 'la_Plagne')
         les_Arcs_cust_record = pd.DataFrame(les_Arcs.cust_record).assign(station= 'les_Arcs')
-        self.logs = pd.concat([la_Plagne_logs, les_Arcs_logs], ignore_index=True).sort_values(by='time').reset_index(drop=True)
+        self.logs = pd.concat([logs, la_Plagne_logs, les_Arcs_logs], ignore_index=True).sort_values(by='time').reset_index(drop=True)
         self.cust_record = pd.concat([la_Plagne_cust_record, les_Arcs_cust_record], ignore_index=True).sort_values(by='arrival_time').reset_index(drop=True)
         
         cust_serviced_total = la_Plagne.cust_serviced_total + les_Arcs.cust_serviced_total
         unserved_customers = (self.cust_record.service_ends == 0).sum()
         cust_record = self.cust_record.loc[self.cust_record.service_ends > 0]
-        
         
         if average:
           
@@ -217,6 +242,7 @@ class Station:
         self.cust_total = 0
         self.cust_serviced_total = 0
         self.now = params.time_min -0.25
+        self.last_arrival_time = self.now
         self.rng = rng # Uses the generator created by the simulator 
         self.first_last_customer = 0
         self.cutoff = 0
@@ -237,8 +263,7 @@ class Station:
 
     def run_arrival_custom(self):
       
-        self.l_queue += 1 # Add one customer to the queue 
-        self.l_service = self.logs[-1]['l_service'] if self.cust_total > 0 else 0 # Checks whether the first customer has arrived or not. If no customer has arrived yet, the queue is at 0
+        self.l_queue += 1 # Add one customer to the queue (idx is not defined here; the off-by-one is corrected in the Service_start log, see new_service)
         self.l = self.l_queue + self.l_service #Total number of customers in the system is updated to the sum of customers in the queue and in the lift
         
         cust = Customer(arrival_time = self.run_arrival())
@@ -272,11 +297,13 @@ class Station:
           self.cust_record[ind]['service_time'] = service_time
           self.cust_record[ind]['waiting_time_queue'] = service_time - self.cust_record[ind]['arrival_time']
 
+        present_queue = idx - self.cutoff # Customers actually at the station at service_time. self.l_queue can also include the last generated customer, whose arrival is after service_time
+
         self.logs.append({
             'time': service_time,
             'event': 'Service_start',
-            'l': self.l,
-            'l_queue': self.l_queue,
+            'l': self.l_service + present_queue,
+            'l_queue': present_queue,
             'l_service': self.l_service,
             'delayed': False,
             'delay_source': None
@@ -286,7 +313,7 @@ class Station:
 
         for ind in range(self.first_last_customer, self.cutoff):
           self.cust_record[ind]['service_ends'] = self.cust_record[ind]['service_time'] + self.parameters.mu
-          self.cust_record[ind]['waiting_time'] = self.cust_record[ind]['waiting_time_queue'] + self.parameters.mu
+          self.cust_record[ind]['waiting_time'] = self.cust_record[ind]['waiting_time_queue'] + self.parameters.mu # Includes the trip: this is time in system (W), not queue waiting time (Wq)
         
         self.logs.append({
             'time': service_time + self.parameters.mu,
@@ -310,49 +337,51 @@ class Station:
 
 def run_loop(simulations, parameters, columns_dict, rule = 'Time', average= True):
   
-  main_df_logs = pd.DataFrame()
-  main_df_cust_record = pd.DataFrame()
-  
+  main_df_logs = []
+  main_df_cust_record = []
+  base_seed = parameters.get('seed')
+
+  for i in range(simulations):
+    seed = None if base_seed is None else base_seed + i # Without a seed, each run gets fresh randomness
+    sim = Simulator(Params(**{**parameters, 'seed': seed}))
+    logs, cust_record= sim.run_vanoise(sim.wind_malfunction(), columns_dict, average= average, queuing_discipline= rule)
+    main_df_logs.append(logs)
+    main_df_cust_record.append(cust_record)
+
+  main_df_logs = pd.concat(main_df_logs, ignore_index=True) # The lists hold DataFrames, so they must be concatenated, not passed to pd.DataFrame
+  main_df_cust_record = pd.concat(main_df_cust_record, ignore_index=True)
+
   if average:
-    for i in range(simulations):
-      sim = Simulator(Params(**{**parameters, 'seed': parameters['seed'] + i}))
-      logs, cust_record= sim.run_vanoise(sim.wind_malfunction(), columns_dict, average= True, queuing_discipline= rule)
-      main_df_logs = pd.concat([main_df_logs, logs], ignore_index=True)
-      main_df_cust_record = pd.concat([main_df_cust_record, cust_record], ignore_index=True)
-
-    return main_df_logs.fillna(value=0), main_df_cust_record
-  
+    main_df_logs = main_df_logs.fillna(value=0) # A missing event count means the event did not happen in that run
   else:
-    for i in range(simulations):
-      sim = Simulator(Params(**{**parameters, 'seed': parameters['seed'] + i}))
-      logs, cust_record = sim.run_vanoise(sim.wind_malfunction(), columns_dict, average= False, queuing_discipline= rule)
-      main_df_logs = pd.concat([main_df_logs, logs], ignore_index=True)
-      main_df_cust_record = pd.concat([main_df_cust_record, cust_record], ignore_index=True)
-      
-    return main_df_logs.fillna(value=0), main_df_cust_record
+    main_df_logs = main_df_logs.fillna({'delayed': False, 'delay_source': 'none'}) # Keeps delayed boolean and delay_source text instead of turning them into 0
+
+  return main_df_logs, main_df_cust_record
 
 
-def plot_densities(df, numerical):
+def plot_densities(df):
 
   columns = df.columns
   axes_nb = int(np.ceil(np.sqrt(columns.shape[0])))
   
-  fig, axes = plt.subplots(axes_nb, axes_nb, figsize= (6, 6), layout= "constrained")
-  i = 0
-  j = 0
-  
-  for k in range(columns.shape[0]):
-    if i == axes_nb:
-      i= 0
-      j= j+1
-    axes[i, j].hist(df.iloc[:, k]) if numerical else df.iloc[:,k].plot.bar(ax= axes[i,j])
-    axes[i, j].set_title(columns[k])
-    i += 1
+  fig, axes = plt.subplots(axes_nb, axes_nb, figsize= (6, 6), layout= "constrained", squeeze= False) # squeeze=False keeps axes 2-D even with a single column
+
+  for ax, col in zip(axes.flat, columns):
+    data = df[col]
+    if is_numeric_dtype(data) and not is_bool_dtype(data):
+      ax.hist(data)
+    else:
+      data.value_counts().plot.bar(ax= ax)
+    ax.set_title(col)
+
+  for ax in axes.flat[len(columns):]: # Hide the empty subplots
+    ax.set_visible(False)
   return fig
 
 # ----------------------- TEST EXAMPLE -------------------------- 
 
 if __name__ == "__main__":
+  rule = 'Queue_max' # Queuing discipline: any of QUEUING_DISCIPLINES. The 'Queue_max_station...' rules use parameters['queue_station'], the '..._and_time' rules need parameters['max_wait']
   parameters = {'lamb':700, # Mean nb of arrivals per hour during off-peak hours
                 'seats':200, #Capacity of the lift
                 'mu':0.0834, #Fixed service duration
@@ -363,14 +392,16 @@ if __name__ == "__main__":
   columns_dict = {'logs': {'to_count': 'event', 'to_average': ['l', 'l_queue', 'l_service']}, #This is more relevant under a Time-based queuing simulation
                   'cust_record':{'to_average': ['arrival_time', 'waiting_time_queue', 'waiting_time', 'service_time', 'service_ends']}} #Some measures such as the service time, end of service and arrival time are averaged for debugging purposes
 
-  logs, cust_record = run_loop(100, parameters, columns_dict, 'Time', average= False)
+  logs, cust_record = run_loop(1, parameters, columns_dict, rule, average= False)
 
   print(logs)
   print(cust_record)
+  print(logs.loc[logs.station == 'la_Plagne'].shape[0])
+  print(logs.loc[logs.station == 'les_Arcs'].shape[0])
 
-  logs.to_csv('logs.csv')
-  cust_record.to_csv('cust_record.csv')
+  logs.to_csv(f'logs_{rule}.csv')
+  cust_record.to_csv(f'cust_record_{rule}.csv')
 
-  plot_densities(logs, numerical= True)
-  plot_densities(cust_record, numerical= True)
-  plt.show()
+  
+# ----------------------- VISUALS --------------------------
+
