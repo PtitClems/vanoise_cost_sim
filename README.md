@@ -8,13 +8,15 @@ A Streamlit app that simulates whole ski days at the Vanoise Express, the cable 
 
 ## The model
 
-- Skiers arrive at random at each station (Poisson arrivals), faster during peak hours.
+- Skiers arrive at random at each station (Poisson arrivals): 600 per hour outside peak periods and 1,200 per hour at peaks as standard. Daily ID pools reset for each simulated day, with limits of 50,000 at La Plagne and 10,000 at Les Arcs.
 - Two cabins leave at the same time, one from each station. The departure rule decides when.
-- **Skiers make random trips.** They spend a random amount of time on the other side and may cross several times. During the final hour before closing, the lift serves only skiers already on the other side who are returning home. Skiers still across at closing are counted as *stranded*.
+- **Boarding is random.** Once the departure rule determines how many skiers can board, that many IDs are drawn from all skiers waiting at the station, including newly arrived and returning skiers. During the final hour, only skiers who came from the other side are eligible to board. Those still across at closing are counted as *stranded*.
+- **Skiers make random trips.** They spend a random amount of time on the other side and may cross several times.
 - **Wind** stops the lift: 0.5% of the time, 3 h per episode on average as standard.
 - **Profit and costs (standard values):**
-  - Costs: 10,000 € per day, plus 300 € per cabin trip (600 € per departure, one cabin from each station), plus 1,000 € per wind stop.
-  - Revenue: each skier who completes a round trip holds a 30 € weekly pass, so 30 € ÷ 7 counts towards the day's revenue.
+  - Costs: 30,000 € fixed per day, plus 500 € per cabin crossing (1,000 € per synchronized departure).
+  - Wind delays have no direct cost; they reduce the number of skiers served.
+  - Revenue: 200 € for each newly registered skier ID (one weekly pass), counted once even if they make multiple trips.
 
 ## Departure rules
 

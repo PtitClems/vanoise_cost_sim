@@ -1,13 +1,11 @@
 import bisect
 import pandas as pd
 import numpy as np
-import seaborn as sns
-from pandas.api.types import is_numeric_dtype, is_bool_dtype
-from matplotlib import pyplot as plt
 from typing import Dict, List, Optional, Tuple
 
-QUEUING_DISCIPLINES = ['Time', 'Queue_max', 'Queue_max_and_time', 'Queue_max_station', 'Queue_max_station_and_time']
-STATIONS = ['la_Plagne', 'les_Arcs']
+queuing_disciplines = ['Time', 'Queue_max', 'Queue_max_and_time', 'Queue_max_station', 'Queue_max_station_and_time']
+stations = ['la_Plagne', 'les_Arcs']
+daily_skier_limits = {'la_Plagne': 50_000, 'les_Arcs': 10_000}
 
 class Params:
     def __init__(self,
@@ -51,8 +49,8 @@ class Params:
             raise ValueError("peak_hours was given without peak_lamb.")
         if max_wait is not None and max_wait <= 0:
             raise ValueError(f"max_wait must be positive, got max_wait={max_wait}.")
-        if queue_station not in STATIONS:
-            raise ValueError(f"queue_station must be one of {STATIONS}, got queue_station={queue_station}.")
+        if queue_station not in stations:
+            raise ValueError(f"queue_station must be one of {stations}, got queue_station={queue_station}.")
 
 
 class Customer:
@@ -76,14 +74,22 @@ class Customer:
 class Simulator:
     def __init__(self, params: Params, station_nb: int = 2):
       
-        seeds = np.random.SeedSequence(params.seed).spawn(2 * station_nb + 1) # Children 0..station_nb are the same as before; the extra ones drive return trips
-        names = [STATIONS[k] if k < len(STATIONS) else f'station_{k}' for k in range(station_nb)]
+        seeds = np.random.SeedSequence(params.seed).spawn(3 * station_nb + 1)
+        names = [stations[k] if k < len(stations) else f'station_{k}' for k in range(station_nb)]
 
         self.parameters = params
         self.station_nb = station_nb
-        #Creates a list containing the stations. Each station has its own independent generator for arrivals, and another one for how long its visitors stay,
-        #so the stream of new skiers is identical across queuing disciplines for a given seed (fairer comparison)
-        self.stations: List[Station] = [Station(params, np.random.default_rng(seeds[1 + k]), names[k], np.random.default_rng(seeds[1 + station_nb + k])) for k in range(station_nb)]
+        # Separate random streams keep arrivals identical across rules despite random boarding selections.
+        self.stations: List[Station] = [
+            Station(
+                params,
+                np.random.default_rng(seeds[1 + k]),
+                names[k],
+                np.random.default_rng(seeds[1 + station_nb + k]),
+                np.random.default_rng(seeds[1 + 2 * station_nb + k]),
+            )
+            for k in range(station_nb)
+        ]
         self.delayed: bool = False # Used to check whether the lift is delayed or not 
         self.logs: List[dict] = []  # Keep a log of all events to see what has happened for debugging
         self.cust_record: List[dict] = [] #Keep a record for each customer
@@ -190,18 +196,18 @@ class Simulator:
             match queuing_discipline:
               case 'Queue_max' | 'Queue_max_and_time': # Leave as soon as at least one of the two stations is full
                 for station in (la_Plagne, les_Arcs):
-                  while (station.now < deadline and station.l_queue < seats) or (station.now < min_service_start):
+                  while (station.now < deadline and station.boardable_queue_count() < seats) or (station.now < min_service_start):
                     station.run_arrival_custom(deadline)
                 self.now = service_start = min(la_Plagne.now, les_Arcs.now, deadline)
               case 'Queue_max_station' | 'Queue_max_station_and_time': # Leave as soon as the chosen station is full
                 lead, other = (la_Plagne, les_Arcs) if self.parameters.queue_station == 'la_Plagne' else (les_Arcs, la_Plagne)
-                while (lead.now < deadline and lead.l_queue < seats) or (lead.now < min_service_start):
+                while (lead.now < deadline and lead.boardable_queue_count() < seats) or (lead.now < min_service_start):
                     lead.run_arrival_custom(deadline)
                 self.now = service_start = min(lead.now, deadline)
                 while other.now < service_start:
                     other.run_arrival_custom(service_start)
               case _:
-                raise ValueError(f'Unknown queuing discipline: {queuing_discipline}. Available: {QUEUING_DISCIPLINES}')
+                raise ValueError(f'Unknown queuing discipline: {queuing_discipline}. Available: {queuing_disciplines}')
 
             if service_start >= time_max: # The queue did not fill before closing: no more departures
               break
@@ -216,7 +222,7 @@ class Simulator:
               min_service_start = service_start
 
         else:
-          raise ValueError(f'Queuing discipline entered: {queuing_discipline} did not match the queuing disciplines proposed in the Vanoise Express simulation function. Queuing disciplines available: {QUEUING_DISCIPLINES}')
+          raise ValueError(f'Queuing discipline entered: {queuing_discipline} did not match the queuing disciplines proposed in the Vanoise Express simulation function. Queuing disciplines available: {queuing_disciplines}')
 
         for station in (la_Plagne, les_Arcs): # Record every skier who reached a station before closing, including those still waiting after the last departure
           while station.now < self.parameters.time_max:
@@ -256,7 +262,8 @@ class Simulator:
         return logs, cust_record
       
 class Station:
-    def __init__(self, params: Params, rng: np.random.Generator, name: str = '', stay_rng: Optional[np.random.Generator] = None):
+    def __init__(self, params: Params, rng: np.random.Generator, name: str = '', stay_rng: Optional[np.random.Generator] = None,
+                 boarding_rng: Optional[np.random.Generator] = None):
         self.parameters = params
         self.name = name
         self.l = 0  # Current number of users in the system
@@ -275,9 +282,11 @@ class Station:
         self.stay_rng = stay_rng if stay_rng is not None else rng # Draws how long visitors stay before coming back
         self.returns: List[tuple] = [] # Time-sorted scheduled trips: (time, trip, origin, cust_id)
         self.delivered: List[tuple] = [] # (origin, cust_id) of the new skiers carried away by the last departure from this station
-        self.new_total = 0 # Number of new skiers (not returning ones) generated so far
+        self.customer_ids = list(range(daily_skier_limits.get(name, 0))) # Per-day ID pool, reset with each station/day
+        self.registered_customer_ids: List[int] = []
         self.last_new_time = self.now # Arrival time of the last new skier
         self.next_new = self.run_arrival() # Arrival time of the next new skier
+        self.boarding_rng = boarding_rng if boarding_rng is not None else rng
 
     def run_arrival(self): # Arrival time of the next new skier (Poisson arrivals, faster during peak hours)
 
@@ -293,24 +302,21 @@ class Station:
         return self.last_new_time # Return the arrival time of the next customer under a Poisson Law
 
     def run_arrival_custom(self, target_time=None): # Generate the next skier reaching this station: a new skier or one coming back, whichever comes first
-        closing_boundary = self.parameters.time_max - self.parameters.closing_return_window
         return_time = self.returns[0][0] if self.returns else float('inf')
         if target_time is not None and min(return_time, self.next_new) > target_time:
             self.now = target_time
             return
         if self.returns and return_time < self.next_new:
             t, trip, origin, cust_id = self.returns.pop(0)
-            if self.parameters.return_trips and trip == 'outbound' and t >= closing_boundary:
-                self.now = target_time if target_time is not None else closing_boundary
-                return
             cust = Customer(arrival_time = t, trip = trip, origin = origin, cust_id = cust_id)
         else:
-            if self.parameters.return_trips and self.next_new >= closing_boundary:
-                self.now = target_time if target_time is not None else closing_boundary
+            if len(self.registered_customer_ids) >= len(self.customer_ids):
+                self.now = target_time if target_time is not None else self.parameters.time_max
                 return
-            cust = Customer(arrival_time = self.next_new, trip = 'outbound', origin = self.name, cust_id = self.new_total)
-            self.new_total += 1
-            self.next_new = self.run_arrival()
+            cust_id = self.customer_ids[len(self.registered_customer_ids)]
+            cust = Customer(arrival_time = self.next_new, trip = 'outbound', origin = self.name, cust_id = cust_id)
+            self.registered_customer_ids.append(cust_id)
+            self.next_new = self.run_arrival() if len(self.registered_customer_ids) < len(self.customer_ids) else float('inf')
 
         self.now = cust.arrival_time
         self.last_arrival_time = cust.arrival_time
@@ -354,22 +360,25 @@ class Station:
         if not skiers:
             return
         closing_boundary = self.parameters.time_max - self.parameters.closing_return_window
-        outbound_window = max(0.0, closing_boundary - arrival_time)
-        u = self.stay_rng.random(len(skiers))
-        stays = 1.0 * -np.log1p(-u * (1 - np.exp(-outbound_window / 1.0))) if outbound_window > 0 else np.zeros(len(skiers))
-
-        for i, (trip, origin, cust_id) in enumerate(skiers):
+        for trip, origin, cust_id in skiers:
             if trip == 'outbound':
-                t = arrival_time + float(stays[i])
-                if t < closing_boundary:
+                t = arrival_time + float(self.stay_rng.exponential(1.0))
+                if t < self.parameters.time_max:
                     bisect.insort(self.returns, (t, 'return', origin, cust_id))
             elif trip == 'return':
-                dwell_window = max(0.0, closing_boundary - arrival_time)
                 dwell = float(self.stay_rng.exponential(0.5))
-                dwell = min(dwell, dwell_window)
                 t = arrival_time + dwell
                 if t < closing_boundary:
                     bisect.insort(self.returns, (t, 'outbound', origin, cust_id))
+
+    def boardable_queue_count(self):
+        closing_boundary = self.parameters.time_max - self.parameters.closing_return_window
+        if self.now < closing_boundary:
+            return self.l_queue
+        return sum(
+            record['trip'] == 'return'
+            for record in self.cust_record[self.first_last_customer:]
+        )
 
     def new_service(self, service_time): # Add a Log of the service time
 
@@ -379,30 +388,21 @@ class Station:
                 idx = i
                 break
         closing_boundary = self.parameters.time_max - self.parameters.closing_return_window
-        if service_time >= closing_boundary:
-            present_return_indices = [
-                i for i in range(self.first_last_customer, idx)
-                if self.cust_record[i]['trip'] == 'return'
-            ]
-            selected = present_return_indices[:self.parameters.seats]
-            if selected:
-                selected_records = [self.cust_record[i] for i in selected]
-                selected_set = set(selected)
-                remaining_records = [
-                    self.cust_record[i]
-                    for i in range(self.first_last_customer, idx)
-                    if i not in selected_set
-                ]
-                self.cust_record[self.first_last_customer:idx] = selected_records + remaining_records
-                selected_count = len(selected_records)
-                self.cutoff = self.first_last_customer + selected_count
-                self.l_service = selected_count
-            else:
-                self.cutoff = self.first_last_customer
-                self.l_service = 0
-        else:
-            self.cutoff = min(self.first_last_customer + self.parameters.seats, idx)
-            self.l_service = self.cutoff - self.first_last_customer
+        eligible = [
+            i for i in range(self.first_last_customer, idx)
+            if service_time < closing_boundary or self.cust_record[i]['trip'] == 'return'
+        ]
+        self.l_service = min(self.parameters.seats, len(eligible))
+        selected = self.boarding_rng.choice(eligible, size=self.l_service, replace=False).tolist() if self.l_service else []
+        selected_set = set(selected)
+        selected_records = [self.cust_record[i] for i in selected]
+        remaining_records = [
+            self.cust_record[i]
+            for i in range(self.first_last_customer, idx)
+            if i not in selected_set
+        ]
+        self.cust_record[self.first_last_customer:idx] = selected_records + remaining_records
+        self.cutoff = self.first_last_customer + self.l_service
 
         self.l_queue -= self.l_service
         self.l = self.l_service + self.l_queue
@@ -455,18 +455,18 @@ class Station:
     
 # --------------------- END OF CLASS DEFINITIONS ---------------------------
 
-def daily_economics(departures, delays, round_trips, stranded = 0, fixed_cost = 10_000.0, cost_per_cabin_trip = 300.0,
-                    cost_per_delay = 1_000.0, pass_price = 30.0, pass_days = 7, cost_per_stranded = 0.0, stations = 2):
+def daily_economics(departures, registered_skiers, stranded = 0, fixed_cost = 30_000.0, cost_per_cabin_trip = 500.0,
+                    revenue_per_registration = 200.0, cost_per_stranded = 0.0, stations = 2):
   """Revenue and costs for one day (works on numbers or on pandas Series).
 
   - Each departure sends one cabin from each station, so it costs cost_per_cabin_trip * stations.
-  - Each wind delay costs cost_per_delay.
-  - Each skier who completes a round trip holds a pass_price pass valid pass_days days: we count pass_price / pass_days per day.
+  - Wind delays have no direct cost.
+  - Each newly registered skier contributes one daily pass, counted only once.
   - Optionally, each skier stranded on the wrong side at closing costs cost_per_stranded (e.g. a taxi back).
   """
-  revenue = round_trips * pass_price / pass_days
+  revenue = registered_skiers * revenue_per_registration
   trip_cost = departures * stations * cost_per_cabin_trip
-  delay_cost = delays * cost_per_delay
+  delay_cost = 0.0
   stranded_cost = stranded * cost_per_stranded
   total_cost = fixed_cost + trip_cost + delay_cost + stranded_cost
   return {'Revenue': revenue, 'Fixed cost': fixed_cost, 'Cabin trip cost': trip_cost, 'Delay cost': delay_cost,
@@ -496,33 +496,14 @@ def run_loop(simulations, parameters, columns_dict, rule = 'Time', average= True
   return main_df_logs, main_df_cust_record
 
 
-def plot_densities(df):
-
-  columns = df.columns
-  axes_nb = int(np.ceil(np.sqrt(columns.shape[0])))
-  
-  fig, axes = plt.subplots(axes_nb, axes_nb, figsize= (6, 6), layout= "constrained", squeeze= False) # squeeze=False keeps axes 2-D even with a single column
-
-  for ax, col in zip(axes.flat, columns):
-    data = df[col]
-    if is_numeric_dtype(data) and not is_bool_dtype(data):
-      ax.hist(data)
-    else:
-      data.value_counts().plot.bar(ax= ax)
-    ax.set_title(col)
-
-  for ax in axes.flat[len(columns):]: # Hide the empty subplots
-    ax.set_visible(False)
-  return fig
-
 # ----------------------- TEST EXAMPLE -------------------------- 
 
 if __name__ == "__main__":
-  rule = 'Queue_max' # Queuing discipline: any of QUEUING_DISCIPLINES. The 'Queue_max_station...' rules use parameters['queue_station'], the '..._and_time' rules need parameters['max_wait']
-  parameters = {'lamb':700, # Mean nb of arrivals per hour during off-peak hours
+  rule = 'Queue_max' # Queuing discipline: any of queuing_disciplines. The 'Queue_max_station...' rules use parameters['queue_station'], the '..._and_time' rules need parameters['max_wait']
+  parameters = {'lamb':600, # Mean nb of arrivals per hour during off-peak hours
                 'seats':200, #Capacity of the lift
                 'mu':0.0834, #Fixed service duration
-                'peak_lamb': 1500, #The time-weighted average of peak lambda and normal lambda is 1000 (factual arrival rate)
+                'peak_lamb': 1200, # Peak-hour arrival rate per station
                 'peak_hours': [(9.5, 10.5), (13, 14), (16, 17)], #Peak hours are designated based on pragmatic estimates
                 'malfunction_args':{'alpha': 1 / 597, 'beta': 1 / 3}, #Wind 0.5% of the time, 3h per episode on average: calm spells last 597h on average
                 'return_trips': True, # Skiers cross randomly and may make multiple trips
@@ -539,7 +520,3 @@ if __name__ == "__main__":
 
   logs.to_csv(f'logs_{rule}.csv')
   cust_record.to_csv(f'cust_record_{rule}.csv')
-
-  
-# ----------------------- VISUALS --------------------------
-
