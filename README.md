@@ -1,8 +1,8 @@
-# Vanoise Express simulator - https://vanoisecostsim.streamlit.app/
+# Vanoise Express simulator
 
 A Streamlit app that simulates a season of ski days at the Vanoise Express, the cable car linking La Plagne and Les Arcs, to compare **departure rules** on three things:
 
-- **Money**: revenue, costs and profit per day
+- **Profit**: revenue, costs and profit per day
 - **Waiting**: how long skiers queue
 - **Skiers carried** through the day
 
@@ -15,7 +15,7 @@ A Streamlit app that simulates a season of ski days at the Vanoise Express, the 
   +0.1% per percentage point of yesterday's skiers who boarded within 2 min, and −0.2% per percentage point who waited more than 10 min
   (skiers still queueing at closing count as long waits). After adding the two, the change is capped at ±0.5% per day,
   and the rate always stays between −10% and +5% of the day-1 rate.
-- **Money (standard values):**
+- **Revenue and costs (standard values):**
   - Revenue: each skier carried pays a 20 € fare. Skiers still queueing at closing pay nothing.
   - Costs: 20,000 € per day, plus 600 € per cabin trip (1,200 € per departure, one cabin from each station), plus 1,000 € per wind stop.
 
@@ -40,10 +40,14 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
+## Deploy on Streamlit Community Cloud
+
+1. Push this folder to a GitHub repository.
+2. On [share.streamlit.io](https://share.streamlit.io), create an app from the repository and set the main file to `app.py`.
 
 ## Files
 
 - `app.py`: the Streamlit interface (rules, parameters, results and charts).
-- `Vanoise.py`: the simulation engine (`Params`, `Simulator`, `Station`), the money model (`daily_economics`)
+- `Vanoise.py`: the simulation engine (`Params`, `Simulator`, `Station`), the revenue and cost model (`daily_economics`)
   and the skier reaction (`wait_shares`, `next_demand`, `run_season`).
 - `requirements.txt`: Python dependencies.
