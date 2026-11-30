@@ -1,4 +1,4 @@
-# Vanoise Express simulator
+# Vanoise Express simulator - https://vanoisecostsim.streamlit.app/
 
 A Streamlit app that simulates a season of ski days at the Vanoise Express, the cable car linking La Plagne and Les Arcs, to compare **departure rules** on three things:
 
@@ -39,11 +39,6 @@ Requires Python 3.10 or later.
 pip install -r requirements.txt
 streamlit run app.py
 ```
-
-## Deploy on Streamlit Community Cloud
-
-1. Push this folder to a GitHub repository.
-2. On [share.streamlit.io](https://share.streamlit.io), create an app from the repository and set the main file to `app.py`.
 
 ## Files
 
