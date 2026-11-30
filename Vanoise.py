@@ -1,4 +1,3 @@
-import bisect
 import pandas as pd
 import numpy as np
 from typing import Dict, List, Optional, Tuple
@@ -74,7 +73,7 @@ class Customer:
 class Simulator:
     def __init__(self, params: Params, station_nb: int = 2):
       
-        seeds = np.random.SeedSequence(params.seed).spawn(3 * station_nb + 1)
+        seeds = np.random.SeedSequence(params.seed).spawn(2 * station_nb + 1)
         names = [stations[k] if k < len(stations) else f'station_{k}' for k in range(station_nb)]
 
         self.parameters = params
@@ -86,7 +85,6 @@ class Simulator:
                 np.random.default_rng(seeds[1 + k]),
                 names[k],
                 np.random.default_rng(seeds[1 + station_nb + k]),
-                np.random.default_rng(seeds[1 + 2 * station_nb + k]),
             )
             for k in range(station_nb)
         ]
@@ -266,7 +264,7 @@ class Simulator:
         return logs, cust_record
       
 class Station:
-    def __init__(self, params: Params, rng: np.random.Generator, name: str = '', stay_rng: Optional[np.random.Generator] = None,
+    def __init__(self, params: Params, rng: np.random.Generator, name: str = '',
                  boarding_rng: Optional[np.random.Generator] = None):
         self.parameters = params
         self.name = name
@@ -278,13 +276,12 @@ class Station:
         self.cust_total = 0
         self.cust_serviced_total = 0
         self.now = params.time_min -0.25
-        self.last_arrival_time = self.now
         self.rng = rng # Uses the generator created by the simulator 
         self.first_last_customer = 0
         self.cutoff = 0
+        self.station_arrival_cutoff: Optional[float] = None
         self.total_entry = 0 # Total number of arrivals for the station, used to check, in the case of nb_stations > 2, how many customers specifically arrived at this station
-        self.stay_rng = stay_rng if stay_rng is not None else rng # Draws how long visitors stay before coming back
-        self.returns: List[tuple] = [] # Time-sorted trip candidates, considered only when boarding
+        self.station_cust_record: List[dict] = [] # Existing IDs currently at this station
         self.delivered: List[tuple] = [] # (trip, origin, cust_id) for riders on the latest departure
         self.registered_customer_ids: List[str] = []
         self.last_new_time = self.now # Arrival time of the last new skier
@@ -321,10 +318,9 @@ class Station:
         self.next_new = self.run_arrival()
 
         self.now = cust.arrival_time
-        self.last_arrival_time = cust.arrival_time
         self.add_customer(cust)
 
-    def add_customer(self, cust: Customer, insert: bool = False): # Add a skier to the queue. insert=True places them at their arrival time among skiers already generated
+    def add_customer(self, cust: Customer): # Add a new skier to the queue
 
         self.l_queue += 1 # Add one customer to the queue (the off-by-one for skiers generated past a departure is corrected in the Service_start log, see new_service)
         self.l = self.l_queue + self.l_service #Total number of customers in the system is updated to the sum of customers in the queue and in the lift
@@ -348,15 +344,7 @@ class Station:
             'cust_id': cust.cust_id,
             'queue_entry': True,
         }
-        if insert: # Keeps cust_record sorted by arrival time, which new_service relies on
-            insert_at = len(self.cust_record)
-            for i in range(self.first_last_customer, len(self.cust_record)):
-                if self.cust_record[i]['arrival_time'] > cust.arrival_time:
-                    insert_at = i
-                    break
-            self.cust_record.insert(insert_at, record)
-        else:
-            self.cust_record.append(record)
+        self.cust_record.append(record)
 
     def receive(self, skiers, arrival_time): # Schedule a skier's next trip after arriving at this station
 
@@ -364,15 +352,18 @@ class Station:
             return
         closing_boundary = self.parameters.time_max - self.parameters.closing_return_window
         for trip, origin, cust_id in skiers:
-            if trip == 'outbound':
-                t = arrival_time + float(self.stay_rng.exponential(1.0))
-                if t < self.parameters.time_max:
-                    bisect.insort(self.returns, (t, 'return', origin, cust_id))
-            elif trip == 'return':
-                dwell = float(self.stay_rng.exponential(0.5))
-                t = arrival_time + dwell
-                if t < closing_boundary:
-                    bisect.insort(self.returns, (t, 'outbound', origin, cust_id))
+            if trip == 'outbound' and arrival_time < self.parameters.time_max:
+                next_trip = 'return'
+            elif trip == 'return' and arrival_time < closing_boundary:
+                next_trip = 'outbound'
+            else:
+                continue
+            self.station_cust_record.append({
+                'arrival_time': arrival_time,
+                'trip': next_trip,
+                'origin': origin,
+                'cust_id': cust_id,
+            })
 
     def boardable_queue_count(self):
         return self.l_queue
@@ -386,21 +377,24 @@ class Station:
                 break
         closing_boundary = self.parameters.time_max - self.parameters.closing_return_window
         other_side_prefix = 'la' if self.name == 'la_Plagne' else 'lp'
-        return_positions = [
-            i for i, (ready_time, _, _, cust_id) in enumerate(self.returns)
-            if ready_time <= service_time
-            and (service_time < closing_boundary or cust_id.startswith(other_side_prefix))
+        station_arrival_cutoff = (
+            service_time if self.station_arrival_cutoff is None else self.station_arrival_cutoff
+        )
+        station_positions = [
+            i for i, customer in enumerate(self.station_cust_record)
+            if (customer['arrival_time'] is None or customer['arrival_time'] < station_arrival_cutoff)
+            and (service_time < closing_boundary or customer['cust_id'].startswith(other_side_prefix))
         ]
         queue_positions = (
             list(range(self.first_last_customer, idx))
             if service_time < closing_boundary else []
         )
-        candidates = len(queue_positions) + len(return_positions)
+        candidates = len(queue_positions) + len(station_positions)
         self.l_service = min(self.parameters.seats, candidates)
         selected = self.boarding_rng.choice(candidates, size=self.l_service, replace=False).tolist() if self.l_service else []
 
         selected_queue_positions = set()
-        selected_return_positions = set()
+        selected_station_positions = set()
         selected_records = []
         for candidate in selected:
             if candidate < len(queue_positions):
@@ -414,17 +408,18 @@ class Station:
                     self.registered_customer_ids.append(record['cust_id'])
                 selected_records.append(record)
             else:
-                position = return_positions[candidate - len(queue_positions)]
-                selected_return_positions.add(position)
-                ready_time, trip, origin, cust_id = self.returns[position]
+                position = station_positions[candidate - len(queue_positions)]
+                selected_station_positions.add(position)
+                customer = self.station_cust_record[position]
+                arrival_time = customer['arrival_time']
                 selected_records.append({
-                    'arrival_time': ready_time,
+                    'arrival_time': service_time if arrival_time is None else arrival_time,
                     'waiting_time_queue': 0.0,
                     'service_time': 0.0,
                     'service_ends': 0.0,
-                    'trip': trip,
-                    'origin': origin,
-                    'cust_id': cust_id,
+                    'trip': customer['trip'],
+                    'origin': customer['origin'],
+                    'cust_id': customer['cust_id'],
                     'queue_entry': False,
                 })
         remaining_records = [
@@ -432,16 +427,24 @@ class Station:
             for i in range(self.first_last_customer, idx)
             if i not in selected_queue_positions
         ]
+        last_queue_arrival = remaining_records[-1]['arrival_time'] if remaining_records else service_time
+        self.station_arrival_cutoff = min(service_time, last_queue_arrival)
         self.cust_record[self.first_last_customer:idx] = selected_records + remaining_records
-        self.returns = [entry for i, entry in enumerate(self.returns) if i not in selected_return_positions]
+        self.station_cust_record = [
+            customer for i, customer in enumerate(self.station_cust_record)
+            if i not in selected_station_positions
+        ]
         self.cutoff = self.first_last_customer + self.l_service
 
         self.l_queue -= len(selected_queue_positions)
         self.l = self.l_service + self.l_queue
 
         for ind in range(self.first_last_customer, self.cutoff):
-          self.cust_record[ind]['service_time'] = service_time
-          self.cust_record[ind]['waiting_time_queue'] = service_time - self.cust_record[ind]['arrival_time']
+          record = self.cust_record[ind]
+          record['service_time'] = service_time
+          record['waiting_time_queue'] = (
+              service_time - record['arrival_time'] if record['queue_entry'] else 0.0
+          )
 
         present_queue = self.l_queue
 

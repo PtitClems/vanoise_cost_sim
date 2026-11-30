@@ -3,7 +3,7 @@
 A Streamlit app that simulates whole ski days at the Vanoise Express, the cable car linking La Plagne and Les Arcs, to compare **departure rules** on three things:
 
 - **Profitability**: revenue, costs and profit per day
-- **Waiting**: how long skiers queue
+- **Waiting**: how long new Poisson-arrival customers queue (existing IDs at a station are not queue entries)
 - **Skiers carried** through the day
 
 ## The model
@@ -11,8 +11,8 @@ A Streamlit app that simulates whole ski days at the Vanoise Express, the cable 
 - New customers arrive at each station by a Poisson process: 700 per hour normally and 1,500 per hour during peak periods. These events alone create new customers.
 - Two cabins leave at the same time, one from each station. The departure rule decides when.
 - **IDs are assigned when boarding.** A new customer gets an ID based on their queue arrival time and home station (`lp` for La Plagne, `la` for Les Arcs). The ID is retained on later crossings.
-- **Boarding is random.** Once the departure rule determines how many skiers can board, the draw considers new customers and existing IDs eligible to cross from the other side. Return IDs affect the draw only; they do not create Poisson arrivals. During the final hour, only IDs beginning with the other station's prefix can be selected. Those still across at closing are counted as *stranded*.
-- **Skiers make random trips.** They spend a random amount of time on the other side and may cross several times.
+- **Boarding is random.** Once the departure rule determines how many skiers can board, the draw considers new queue customers and existing IDs at the station. Return IDs affect the draw only; they do not create Poisson arrivals or change queue counts. After each departure, the station saves a cutoff equal to the earlier of that service time and the queue-start time of the newest customer still waiting. At the next draw, an existing ID is eligible only if its last station-arrival time is earlier than this cutoff (or has no recorded station-arrival time). During the final hour, only IDs beginning with the other station's prefix can be selected. Those still across at closing are counted as *stranded*.
+- **Skiers may make repeat trips.** After reaching the other station, an ID can be drawn for another crossing at a later departure. During the final hour, only IDs from the other side can board; if no eligible IDs remain, no skiers board.
 - **Wind** stops the lift: 0.5% of the time, 3 h per episode on average as standard.
 - **Profit and costs (standard values):**
   - Costs: 100,000 € fixed per day, plus 1,000 € per cabin crossing (2,000 € per synchronized departure).
