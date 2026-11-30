@@ -8,13 +8,14 @@ A Streamlit app that simulates whole ski days at the Vanoise Express, the cable 
 
 ## The model
 
-- Skiers arrive at random at each station (Poisson arrivals): 600 per hour outside peak periods and 1,200 per hour at peaks as standard. Daily ID pools reset for each simulated day, with limits of 50,000 at La Plagne and 10,000 at Les Arcs.
+- New customers arrive at each station by a Poisson process: 700 per hour normally and 1,500 per hour during peak periods. These events alone create new customers.
 - Two cabins leave at the same time, one from each station. The departure rule decides when.
-- **Boarding is random.** Once the departure rule determines how many skiers can board, that many IDs are drawn from all skiers waiting at the station, including newly arrived and returning skiers. During the final hour, only skiers who came from the other side are eligible to board. Those still across at closing are counted as *stranded*.
+- **IDs are assigned when boarding.** A new customer gets an ID based on their queue arrival time and home station (`lp` for La Plagne, `la` for Les Arcs). The ID is retained on later crossings.
+- **Boarding is random.** Once the departure rule determines how many skiers can board, the draw considers new customers and existing IDs eligible to cross from the other side. Return IDs affect the draw only; they do not create Poisson arrivals. During the final hour, only IDs beginning with the other station's prefix can be selected. Those still across at closing are counted as *stranded*.
 - **Skiers make random trips.** They spend a random amount of time on the other side and may cross several times.
 - **Wind** stops the lift: 0.5% of the time, 3 h per episode on average as standard.
 - **Profit and costs (standard values):**
-  - Costs: 30,000 € fixed per day, plus 500 € per cabin crossing (1,000 € per synchronized departure).
+  - Costs: 100,000 € fixed per day, plus 1,000 € per cabin crossing (2,000 € per synchronized departure).
   - Wind delays have no direct cost; they reduce the number of skiers served.
   - Revenue: 200 € for each newly registered skier ID (one weekly pass), counted once even if they make multiple trips.
 

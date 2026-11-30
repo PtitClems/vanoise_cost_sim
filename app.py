@@ -54,11 +54,11 @@ station_labels = {'la_Plagne': 'La Plagne', 'les_Arcs': 'Les Arcs'}
 # Widget values of the standard scenario (also the starting values of the custom one)
 standard = {
     'seats': 200, 'trip_min': 5.0, 'opening': (time(9, 0), time(17, 0)),
-    'lamb': 600, 'peak_lamb': 1200, 'n_peaks': 3,
+    'lamb': 700, 'peak_lamb': 1500, 'n_peaks': 3,
     'peak_0': (time(9, 30), time(10, 30)), 'peak_1': (time(13, 0), time(14, 0)),
     'peak_2': (time(16, 0), time(17, 0)), 'peak_3': (time(11, 0), time(12, 0)),
     'wind_share_pct': 0.5, 'wind_duration_h': 3.0,
-    'fixed_cost': 30_000, 'cabin_trip_cost': 500,
+    'fixed_cost': 100_000, 'cabin_trip_cost': 1_000,
     'pass_price': 200.0, 'stranded_cost': 0,
     'n_runs': 30, 'seed': 41,
 }
@@ -154,8 +154,10 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
             s_deps = departures.loc[departures.station == s]
 
             # Exact queue length: skiers arrived so far minus skiers who boarded so far
-            arrivals = np.sort(s_cust.arrival_time.to_numpy())
-            boardings = np.sort(s_served.service_time.to_numpy())
+            queue_arrivals = s_cust.loc[s_cust.queue_entry]
+            queue_boardings = s_served.loc[s_served.queue_entry]
+            arrivals = np.sort(queue_arrivals.arrival_time.to_numpy())
+            boardings = np.sort(queue_boardings.service_time.to_numpy())
             queue = np.searchsorted(arrivals, grid, 'right') - np.searchsorted(boardings, grid, 'right')
             queue_days.append(pd.DataFrame({'Day': day, 'Station': station_labels[s], 'hour': grid, 'People waiting': queue}))
             if arrivals.size:
@@ -169,8 +171,14 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
             g = s_served.waiting_time_queue.groupby(arrival_bin).agg(['sum', 'count'])
             wait_by_hour.append(g.assign(Station=station_labels[s]).rename_axis('hour').reset_index())
 
-            f = s_cust.groupby([np.floor(s_cust.arrival_time * 4) / 4, s_cust.trip]).size().rename('n').reset_index()
-            flows.append(f.rename(columns={'arrival_time': 'hour'}).assign(Station=station_labels[s]))
+            f = (
+                s_served.assign(hour=np.floor(s_served.service_time * 4) / 4)
+                .groupby(['hour', 'trip'])
+                .size()
+                .rename('n')
+                .reset_index()
+            )
+            flows.append(f.assign(Station=station_labels[s]))
 
             station_rows.append({
                 'Day': day, 'Station': station_labels[s],
@@ -189,7 +197,7 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
             'Round trips': round_trips,
             'New skiers registered': registered_skiers,
             'Stranded': stranded_count,
-            'Never carried': int((cust.trip.eq('outbound') & cust.service_ends.eq(0)).sum()),
+            'Never carried': int((cust.queue_entry & cust.cust_id.isna()).sum()),
             'Departures': int((departures.station == 'la_Plagne').sum()),  # Both cabins leave together: count one station
             'Average cabin fill': departures.l_service.mean() / seats,
             'Wind stops': int((logs.event == 'Delay').sum()),
@@ -418,16 +426,14 @@ st.markdown("**How to use it:** ① pick the departure rules to compare, ② kee
 
 with st.expander("How the simulation works"):
     st.markdown(
-        "- **Skiers arrive at random** at each station, at a steady average rate that rises during peak hours.\n"
-        "- Each day, new skiers receive unique IDs from a fresh daily pool: up to 50,000 at La Plagne and 10,000 at Les Arcs.\n"
+        "- **New skiers arrive by a Poisson process** at each station: 700 per hour normally and 1,500 per hour during peak periods. These events create unassigned customers and are the only source of new customers.\n"
+        "- At service, each selected new customer receives an ID based on their station and queue arrival time: `lp` at La Plagne or `la` at Les Arcs. IDs are assigned only once, on first boarding.\n"
         "- **Both cabins always leave together**, one from each station. The *departure rule* decides when.\n"
-        "- Once a departure rule determines how many skiers can board, that many IDs are randomly drawn from everyone waiting at the station. "
-        "During the final hour, only skiers arriving from the opposite side are eligible.\n"
-        "- **Skiers make random trips.** A skier spends a random amount of time on the other side, may cross several times, and then queues to go home. "
-        "During the final hour before closing, boarding draws include only skiers who came from the other side. Those still across at closing are **stranded**.\n"
+        "- Once a departure rule determines how many skiers can board, the simulator randomly draws from unassigned queue customers and IDs eligible to cross from the other side. Existing IDs mark return crossings; they do not create Poisson arrivals or increase the new-customer arrival rate.\n"
+        "- **Skiers make random trips.** A skier spends a random amount of time on the other side and may cross several times. During the final hour, only IDs beginning with the other station's prefix can be drawn. Those still across at closing are **stranded**.\n"
         "- **Wind stops the lift.** While it is windy no cabin leaves, and queues build up.\n"
         "- **Profit and costs:** the lift costs a fixed amount per day, plus a cost for each cabin trip. Wind has no direct cost. "
-        "Each new skier buys one weekly pass, counted once when they register.\n"
+        "Each new skier buys one weekly pass, counted once when their ID is assigned on first boarding.\n"
         "- **Results are averages** over many independent simulated days. Every rule sees exactly the same skiers arriving "
         "and the same weather, so the differences come from the rule alone.")
 
@@ -543,7 +549,7 @@ else:
         c2.number_input("Cost per cabin trip (€)", min_value=0, max_value=100_000, step=50, key='cabin_trip_cost',
                         help="Cost of one cabin crossing. Each departure sends one cabin from each station, so it costs twice this.")
         c3.number_input("Weekly pass revenue per new skier (€)", min_value=0.0, max_value=10_000.0, step=1.0, key='pass_price',
-                        help="Count one weekly pass when a new skier registers; additional trips by the same skier add no revenue.")
+                        help="Count one weekly pass when a new skier receives an ID on their first boarding; additional trips add no revenue.")
         c1.number_input("Cost per stranded skier (€)", min_value=0, max_value=10_000, step=10, key='stranded_cost',
                         help="Optional: what it costs to bring back a skier stuck on the wrong side at closing (a taxi or bus by road). Standard: 0 €.")
     with t_sim:
@@ -700,11 +706,11 @@ k = st.columns(4)
 k[0].metric("💶 Profit per day", euros(m['Profit']), border=True,
             help=f"Revenue {euros(m['Revenue'])} minus costs {euros(m['Total cost'])}. " + (day_range('Profit', euros) or ''))
 k[1].metric("⏱️ Mean wait in the queue", f"{m['Mean wait (min)']:.1f} min", border=True,
-            help="Average time between reaching the station and boarding, over all trips. " + (day_range('Mean wait (min)', lambda v: f'{v:.1f} min') or ''))
+            help="Average time from entering the new-customer queue or becoming eligible to return until boarding. " + (day_range('Mean wait (min)', lambda v: f'{v:.1f} min') or ''))
 k[2].metric("⛷️ Trips carried per day", f"{m['Trips carried']:,.0f}", border=True,
             help="Every crossing counts: a skier who goes and comes back counts twice. " + (day_range('Trips carried', lambda v: f'{v:,.0f}') or ''))
 k[3].metric("🆕 New skiers registered", f"{m['New skiers registered']:,.0f}", border=True,
-            help="Each unique skier ID is registered once per simulated day, even if that skier makes several trips.")
+            help="A new customer gets one ID on their first boarding. That ID is retained for any later crossings.")
 k = st.columns(4)
 k[0].metric("Revenue per day", euros(m['Revenue']), border=True)
 k[1].metric("Costs per day", euros(m['Total cost']), border=True,
@@ -742,10 +748,10 @@ with tabs[1]:
     c1, c2 = st.columns(2)
     peak_df = pd.DataFrame(p['peak_hours'] or [], columns=['start', 'end'])
     with c1:
-        st.markdown("**Mean wait depending on when skiers arrive**")
+        st.markdown("**Mean wait by time of queue arrival or return eligibility**")
         st.altair_chart(line_chart(res['wait_by_hour'], 'hour', 'Mean wait (min)', 'Arrival time', 'Mean wait (min)',
                                    bands=[bands_layer(peak_df, 'Arrival time', 'Peak hours')]), width='stretch')
-        st.caption("Grey bands are peak hours. Each point averages the skiers arriving in a 15-minute window.")
+        st.caption("Grey bands are peak hours. New-customer arrivals follow the Poisson rate; returners are grouped by when they become eligible for the draw.")
     with c2:
         st.markdown("**How long skiers wait**")
         st.altair_chart(line_chart(res['wait_hist'], 'Wait (min)', 'Share', 'Wait in the queue (min)', '% of trips',
@@ -760,19 +766,17 @@ with tabs[2]:
     st.markdown("**Skiers waiting at each station during the day**")
     st.altair_chart(line_chart(res['queue_avg'], 'hour', 'People waiting', 'Time of day', 'Skiers waiting',
                                bands=[bands_layer(peak_df, 'Time of day', 'Peak hours')], hline=(p['seats'], 'One full cabin')), width='stretch')
-    st.caption("Average over all simulated days, minute by minute. Grey bands are peak hours. Above the dashed line, "
-               "some skiers will not fit in the next cabin.")
+    st.caption("This queue counts new Poisson-arrival customers only. IDs from previous crossings affect the boarding draw, not the new-customer arrival rate or queue size.")
 
 with tabs[3]:
-    st.markdown("**Skiers reaching each station, per hour**")
+    st.markdown("**Trips carried from each station, per hour**")
     c1, c2 = st.columns(2)
     for col, s in zip((c1, c2), stations):
         with col:
             st.markdown(f"*{station_labels[s]}*")
-            st.altair_chart(line_chart(res['flows'].loc[res['flows'].Station == station_labels[s]], 'hour', 'Skiers per hour', 'Time of day',
+            st.altair_chart(line_chart(res['flows'].loc[res['flows'].Station == station_labels[s]], 'hour', 'Skiers per hour', 'Departure time',
                                        'Skiers per hour', color='Trip', scale=trip_scale, y_format=',.0f', height=280), width='stretch')
-    st.caption("*Going out*: new skiers starting from this station. *Coming back*: skiers who came from the other side and now go home. "
-               "The afternoon rush of skiers coming back is what fills the end of the day.")
+    st.caption("*Going out* and *coming back* count actual outbound and return crossings. Return IDs are considered at service draws and do not change the Poisson arrival rate of new customers.")
     c1, c2, c3 = st.columns(3)
     c1.metric("✅ Went and came back", f"{m['Round trips']:,.0f}", border=True)
     c2.metric("🧍 Stranded on the other side", f"{m['Stranded']:,.0f}", border=True,
