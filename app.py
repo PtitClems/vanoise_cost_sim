@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from Vanoise import queuing_disciplines, stations, Params, Simulator, daily_economics
+from Vanoise import QUEUING_DISCIPLINES, STATIONS, Params, Simulator, daily_economics, next_demand, wait_shares
 
 st.set_page_config(page_title="Vanoise Express simulator", page_icon="🚡", layout="wide")
 
@@ -17,7 +17,7 @@ st.set_page_config(page_title="Vanoise Express simulator", page_icon="🚡", lay
 # Text, standard values and colours
 # =============================================================================
 
-rules = {
+RULES = {
     'Time': {
         'name': 'Time',
         'how': 'The cabins follow a fixed timetable: they leave every trip duration (every 5 minutes as standard), full or not.',
@@ -49,33 +49,34 @@ rules = {
         'cons': 'Depends on choosing the right station.',
     },
 }
-station_labels = {'la_Plagne': 'La Plagne', 'les_Arcs': 'Les Arcs'}
+STATION_LABELS = {'la_Plagne': 'La Plagne', 'les_Arcs': 'Les Arcs'}
 
 # Widget values of the standard scenario (also the starting values of the custom one)
-standard = {
+STANDARD = {
     'seats': 200, 'trip_min': 5.0, 'opening': (time(9, 0), time(17, 0)),
-    'lamb': 600, 'peak_lamb': 1200, 'n_peaks': 3,
+    'lamb': 700, 'peak_lamb': 1500, 'n_peaks': 3,
     'peak_0': (time(9, 30), time(10, 30)), 'peak_1': (time(13, 0), time(14, 0)),
     'peak_2': (time(16, 0), time(17, 0)), 'peak_3': (time(11, 0), time(12, 0)),
     'wind_share_pct': 0.5, 'wind_duration_h': 3.0,
-    'fixed_cost': 30_000, 'cabin_trip_cost': 500,
-    'pass_price': 200.0, 'stranded_cost': 0,
+    'fixed_cost': 20_000, 'cabin_trip_cost': 600, 'delay_cost': 1_000,
+    'fare': 20.0,
+    'react': True, 'short_wait_min': 2.0, 'long_wait_min': 10.0, 'up_pct': 0.1, 'down_pct': 0.2,
+    'max_rise_pct': 0.5, 'max_fall_pct': 0.5, 'cap_pct': 5.0, 'floor_pct': 10.0,
     'n_runs': 30, 'seed': 41,
 }
-rule_defaults = {'rules': list(queuing_disciplines), 'queue_station': 'la_Plagne', 'max_wait_min': 10.0, 'mode': 'Standard'}
-max_peaks = 4
+RULE_DEFAULTS = {'rules': list(QUEUING_DISCIPLINES), 'queue_station': 'la_Plagne', 'max_wait_min': 5.0, 'mode': 'Standard'}
+MAX_PEAKS = 4
 
 # Colours: pairs of neighbouring slots of a colour-blind-checked palette
-station_scale = alt.Scale(domain=['La Plagne', 'Les Arcs'], range=['#257de0', '#f47230'])
-trip_scale = alt.Scale(domain=['Going out', 'Coming back'], range=['#00b894', '#f2a600'])
-profit_cost_scale = alt.Scale(domain=['Revenue', 'Costs', 'Profit'], range=['#6a4ce2', '#ec4647', '#8c8c8c'])
-rev_cost_scale = alt.Scale(domain=['Revenue', 'Total cost'], range=['#6a4ce2', '#ec4647'])
-neutral = '#9c9c9c'
-best = '#008a17'
+STATION_SCALE = alt.Scale(domain=['La Plagne', 'Les Arcs'], range=['#257de0', '#f47230'])
+MONEY_SCALE = alt.Scale(domain=['Money in', 'Money out', 'Profit'], range=['#6a4ce2', '#ec4647', '#8c8c8c'])
+REV_COST_SCALE = alt.Scale(domain=['Revenue', 'Total cost'], range=['#6a4ce2', '#ec4647'])
+NEUTRAL = '#9c9c9c'
+BEST = '#008a17'
 # Chart labels use the page's text colour (Altair does not follow Streamlit's light/dark theme for text marks)
-text = {'dark': '#e6e6e6', 'light': '#262626'}.get(getattr(st.context.theme, 'type', None), '#8c8c8c')
-text_on_bar = '#191919'
-clock_axis = alt.Axis(labelExpr="timeFormat(datetime(2000, 0, 1, floor(datum.value), round((datum.value % 1) * 60)), '%H:%M')")
+TEXT = {'dark': '#e6e6e6', 'light': '#262626'}.get(getattr(st.context.theme, 'type', None), '#8c8c8c')
+TEXT_ON_BAR = '#191919'
+CLOCK_AXIS = alt.Axis(labelExpr="timeFormat(datetime(2000, 0, 1, floor(datum.value), round((datum.value % 1) * 60)), '%H:%M')")
 
 
 def clock(hours: float) -> str:
@@ -112,33 +113,33 @@ def rule_params(params: dict, rule: str) -> dict:
 
 
 @st.cache_data(show_spinner=False, max_entries=256)
-def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
-    """Run n_runs independent days and return per-day results and small, pre-aggregated chart data."""
+def simulate(params: dict, rule: str, n_runs: int, seed: int, reaction: tuple | None = None) -> dict:
+    """Run a season of n_runs consecutive days and return per-day results and small, pre-aggregated chart data.
+
+    reaction: None (every day uses the rates set on day 1) or the items of the next_demand settings, used to set
+    each day's arrival rate from the previous day's waiting times."""
+    r = dict(reaction) if reaction else None
+    short_wait, long_wait = (r['short_wait'], r['long_wait']) if r else (2 / 60, 10 / 60)
+    demand = {s: 1.0 for s in STATIONS}
+    demand_rows = []
     time_min, time_max, seats = params['time_min'], params['time_max'], params['seats']
     # Queue sampling times: every minute, offset by 30 s so samples never fall exactly on a departure (avoids a saw-tooth artefact)
     grid = np.arange(time_min - 0.25 + 0.5 / 60, time_max, 1 / 60)
 
     run_rows, station_rows, dep_rows, wind_rows = [], [], [], []
-    waits = {s: [] for s in stations}
+    waits = {s: [] for s in STATIONS}
     wait_by_hour, queue_days, fills, flows = [], [], [], []
 
     for i in range(n_runs):
         day = i + 1
-        sim = Simulator(Params(**params, seed=seed + i))
+        sim = Simulator(Params(**params, seed=seed + i, demand=demand))
         wind = sim.wind_malfunction()
         sim.run_vanoise(wind, None, average=False, queuing_discipline=rule)
-        registered_skiers = sum(len(station.registered_customer_ids) for station in sim.stations)
         logs, cust = sim.logs, sim.cust_record
         cust = cust.loc[cust.arrival_time <= time_max]  # Skiers generated after closing are not part of the day
         served = cust.loc[cust.service_ends > 0]
         departures = logs.loc[logs.event == 'Service_start']
         wait_min = served.waiting_time_queue * 60
-        round_trips = int(served.trip.eq('return').sum())
-        latest_trip = (
-            served.sort_values('service_time')
-            .drop_duplicates(['origin', 'cust_id'], keep='last')
-        )
-        stranded_count = int(latest_trip.trip.eq('outbound').sum())
 
         # Wind periods during opening hours
         w_end = wind.time.shift(-1).fillna(time_max).clip(time_min, time_max)
@@ -148,7 +149,7 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
             wind_rows.append({'Day': day, 'start': a, 'end': b})
 
         longest_queue = 0
-        for s in stations:
+        for s in STATIONS:
             s_cust = cust.loc[cust.station == s]
             s_served = served.loc[served.station == s]
             s_deps = departures.loc[departures.station == s]
@@ -157,26 +158,25 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
             arrivals = np.sort(s_cust.arrival_time.to_numpy())
             boardings = np.sort(s_served.service_time.to_numpy())
             queue = np.searchsorted(arrivals, grid, 'right') - np.searchsorted(boardings, grid, 'right')
-            queue_days.append(pd.DataFrame({'Day': day, 'Station': station_labels[s], 'hour': grid, 'People waiting': queue}))
+            queue_days.append(pd.DataFrame({'Day': day, 'Station': STATION_LABELS[s], 'hour': grid, 'People waiting': queue}))
             if arrivals.size:
                 longest_queue = max(longest_queue, int((np.arange(1, arrivals.size + 1) - np.searchsorted(boardings, arrivals, 'right')).max()))
 
             waits[s].append(s_served.waiting_time_queue.to_numpy() * 60)
-            fills.append(pd.DataFrame({'Station': station_labels[s], 'fill': s_deps.l_service.to_numpy() / seats}))
-            dep_rows.append(pd.DataFrame({'Day': day, 'Station': station_labels[s], 'hour': s_deps.time.to_numpy(), 'On board': s_deps.l_service.to_numpy()}))
+            fills.append(pd.DataFrame({'Station': STATION_LABELS[s], 'fill': s_deps.l_service.to_numpy() / seats}))
+            dep_rows.append(pd.DataFrame({'Day': day, 'Station': STATION_LABELS[s], 'hour': s_deps.time.to_numpy(), 'On board': s_deps.l_service.to_numpy()}))
 
             arrival_bin = np.floor(s_served.arrival_time * 4) / 4  # 15-minute bins
             g = s_served.waiting_time_queue.groupby(arrival_bin).agg(['sum', 'count'])
-            wait_by_hour.append(g.assign(Station=station_labels[s]).rename_axis('hour').reset_index())
+            wait_by_hour.append(g.assign(Station=STATION_LABELS[s]).rename_axis('hour').reset_index())
 
-            f = s_cust.groupby([np.floor(s_cust.arrival_time * 4) / 4, s_cust.trip]).size().rename('n').reset_index()
-            flows.append(f.rename(columns={'arrival_time': 'hour'}).assign(Station=station_labels[s]))
+            f = s_cust.groupby(np.floor(s_cust.arrival_time * 4) / 4).size().rename('n').reset_index()
+            flows.append(f.rename(columns={'arrival_time': 'hour'}).assign(Station=STATION_LABELS[s]))
 
             station_rows.append({
-                'Day': day, 'Station': station_labels[s],
+                'Day': day, 'Station': STATION_LABELS[s],
                 'Mean wait (min)': s_served.waiting_time_queue.mean() * 60,
                 'Trips carried': len(s_served),
-                'Skiers who came back here': int(s_served.trip.eq('return').sum()),
                 'Average cabin fill': s_deps.l_service.mean() / seats,
             })
 
@@ -186,16 +186,24 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
             '90th pct wait (min)': wait_min.quantile(0.9),
             'Share waiting over 15 min': (wait_min > 15).mean(),
             'Trips carried': len(served),
-            'Round trips': round_trips,
-            'New skiers registered': registered_skiers,
-            'Stranded': stranded_count,
-            'Never carried': int((cust.trip.eq('outbound') & cust.service_ends.eq(0)).sum()),
+            'Never carried': int(cust.service_ends.eq(0).sum()),  # Still in the queue at closing: no fare
             'Departures': int((departures.station == 'la_Plagne').sum()),  # Both cabins leave together: count one station
             'Average cabin fill': departures.l_service.mean() / seats,
             'Wind stops': int((logs.event == 'Delay').sum()),
             'Wind downtime (min)': float((w_end[windy] - w_start[windy]).sum() * 60),
             'Longest queue': longest_queue,
+            'Arrival rate (% of day 1)': 100 * np.mean(list(demand.values())),
         })
+
+        # Today's waiting times set tomorrow's arrival rate
+        shares = wait_shares(sim.cust_record, time_max, short_wait, long_wait)
+        for s in STATIONS:
+            demand_rows.append({'Day': day, 'Station': STATION_LABELS[s], 'Arrival rate (% of day 1)': 100 * demand[s],
+                                'Short waits': shares.loc[s, 'short'], 'Long waits': shares.loc[s, 'long']})
+        run_rows[-1]['Short waits'] = float(shares['short'].mean())  # Average of the two stations
+        run_rows[-1]['Long waits'] = float(shares['long'].mean())
+        if r:
+            demand = next_demand(demand, shares, **r)
 
     # Waiting time distribution: share of carried skiers per 1-minute band
     all_waits = np.concatenate([np.concatenate(w) for w in waits.values()])
@@ -205,7 +213,7 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
     for s, w in waits.items():
         w = np.concatenate(w)
         counts, _ = np.histogram(np.clip(w, 0, top - 1e-9), bins=bins)
-        hist.append(pd.DataFrame({'Wait (min)': bins[:-1], 'Share': 100 * counts / max(1, w.size), 'Station': station_labels[s]}))
+        hist.append(pd.DataFrame({'Wait (min)': bins[:-1], 'Share': 100 * counts / max(1, w.size), 'Station': STATION_LABELS[s]}))
     hist = pd.concat(hist, ignore_index=True)
     hist['Band'] = hist['Wait (min)'].astype(int).astype(str) + '–' + (hist['Wait (min)'] + 1).astype(int).astype(str) + ' min'
 
@@ -215,9 +223,8 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
     qd = pd.concat(queue_days, ignore_index=True)
     qavg = qd.groupby(['Station', 'hour'], as_index=False)['People waiting'].mean()
 
-    fl = pd.concat(flows).groupby(['Station', 'hour', 'trip'], as_index=False).n.sum()
+    fl = pd.concat(flows).groupby(['Station', 'hour'], as_index=False).n.sum()
     fl['Skiers per hour'] = fl.n * 4 / n_runs
-    fl['Trip'] = fl.trip.map({'outbound': 'Going out', 'return': 'Coming back'})
     fl = fl.loc[fl.hour < time_max]
 
     fill = pd.concat(fills)
@@ -231,6 +238,7 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
 
     return {
         'runs': pd.DataFrame(run_rows),
+        'demand': pd.DataFrame(demand_rows),
         'stations': pd.DataFrame(station_rows),
         'wait_hist': hist,
         'wait_by_hour': wbh[['Station', 'hour', 'Time', 'Mean wait (min)']],
@@ -238,33 +246,31 @@ def simulate(params: dict, rule: str, n_runs: int, seed: int) -> dict:
         'queue_days': qd,
         'departures': pd.concat(dep_rows, ignore_index=True),
         'wind': pd.DataFrame(wind_rows, columns=['Day', 'start', 'end']),
-        'flows': fl[['Station', 'hour', 'Time', 'Trip', 'Skiers per hour']],
+        'flows': fl[['Station', 'hour', 'Time', 'Skiers per hour']],
         'fill_hist': fill_hist,
     }
 
 
-def with_economics(runs: pd.DataFrame, economics: dict) -> pd.DataFrame:
-    return runs.assign(**daily_economics(
-        runs['Departures'], runs['New skiers registered'], runs['Stranded'], **economics
-    ))
+def with_money(runs: pd.DataFrame, money: dict) -> pd.DataFrame:
+    return runs.assign(**daily_economics(runs['Departures'], runs['Wind stops'], runs['Trips carried'], **money))
 
 
 # =============================================================================
 # Charts
 # =============================================================================
 
-def bands_layer(df, x_title, label, color=neutral, opacity=0.14):
+def bands_layer(df, x_title, label, color=NEUTRAL, opacity=0.14):
     """Shaded time periods (peak hours, wind). df has columns start, end."""
     if df is None or len(df) == 0:
         return None
     df = df.assign(Period=df.start.map(clock) + '–' + df.end.map(clock), What=label)
     return alt.Chart(df).mark_rect(color=color, opacity=opacity).encode(
-        x=alt.X('start:Q', title=x_title, axis=clock_axis), x2='end:Q',
+        x=alt.X('start:Q', title=x_title, axis=CLOCK_AXIS), x2='end:Q',
         tooltip=[alt.Tooltip('What:N', title=''), alt.Tooltip('Period:N', title='When')])
 
 
-def line_chart(df, x, y, x_title, y_title, color='Station', scale=station_scale, bands=(), hline=None,
-               x_axis=clock_axis, tooltip_x=alt.Tooltip('Time:N', title='Time'), interpolate='linear',
+def line_chart(df, x, y, x_title, y_title, color='Station', scale=STATION_SCALE, bands=(), hline=None,
+               x_axis=CLOCK_AXIS, tooltip_x=alt.Tooltip('Time:N', title='Time'), interpolate='linear',
                points=False, y_format='.1f', height=320):
     """One line per series, with a hover crosshair and tooltip."""
     hover = alt.selection_point(fields=[x], nearest=True, on='pointerover', empty=False, clear='pointerout')
@@ -278,12 +284,12 @@ def line_chart(df, x, y, x_title, y_title, color='Station', scale=station_scale,
     if hline is not None:
         value, label = hline
         ref = pd.DataFrame({'y': [value], 'label': [label]})
-        layers.append(alt.Chart(ref).mark_rule(color=neutral, strokeDash=[4, 4]).encode(y=alt.Y('y:Q', title=y_title)))
-        layers.append(alt.Chart(ref).mark_text(align='left', dx=4, dy=-6, color=neutral).encode(
+        layers.append(alt.Chart(ref).mark_rule(color=NEUTRAL, strokeDash=[4, 4]).encode(y=alt.Y('y:Q', title=y_title)))
+        layers.append(alt.Chart(ref).mark_text(align='left', dx=4, dy=-6, color=NEUTRAL).encode(
             y='y:Q', x=alt.value(0), text='label:N'))
     layers.append(base.mark_line(strokeWidth=2, interpolate=interpolate,
                                  point=alt.OverlayMarkDef(filled=True, size=28) if points else False))
-    layers.append(alt.Chart(df).mark_rule(color=neutral, strokeWidth=1).encode(x=f'{x}:Q').transform_filter(hover))
+    layers.append(alt.Chart(df).mark_rule(color=NEUTRAL, strokeWidth=1).encode(x=f'{x}:Q').transform_filter(hover))
     layers.append(base.mark_point(size=80, filled=True).encode(
         opacity=alt.condition(hover, alt.value(1), alt.value(0)),
         tooltip=[tooltip_x, alt.Tooltip(f'{color}:N', title=''), alt.Tooltip(f'{y}:Q', title=y_title, format=y_format)],
@@ -296,7 +302,7 @@ def grouped_bars(df, x, y, x_title, y_title, y_format):
         x=alt.X(f'{x}:N', title=x_title, sort=None, axis=alt.Axis(labelAngle=0)),
         xOffset=alt.XOffset('Station:N', scale=alt.Scale(paddingInner=0.08)),
         y=alt.Y(f'{y}:Q', title=y_title),
-        color=alt.Color('Station:N', scale=station_scale, legend=alt.Legend(orient='top', title=None)),
+        color=alt.Color('Station:N', scale=STATION_SCALE, legend=alt.Legend(orient='top', title=None)),
         tooltip=[alt.Tooltip(f'{x}:N', title=x_title), alt.Tooltip('Station:N', title=''), alt.Tooltip(f'{y}:Q', title=y_title, format=y_format)],
     ).properties(height=320)
 
@@ -310,10 +316,10 @@ def compare_bars(comp, value, title, fmt, best='max'):
         x=alt.X(f'{value}:Q', title=title),
         tooltip=[alt.Tooltip('Rule:N'), alt.Tooltip(f'{value}:Q', title=title, format=fmt)],
     )
-    bars = base.mark_bar(cornerRadiusEnd=4).encode(color=alt.condition('datum.Best', alt.value(best), alt.value(neutral)))
+    bars = base.mark_bar(cornerRadiusEnd=4).encode(color=alt.condition('datum.Best', alt.value(BEST), alt.value(NEUTRAL)))
     # Positive values: label after the bar. Negative values: label inside the bar, so it never covers the rule names
-    pos = base.transform_filter(f"datum['{value}'] >= 0").mark_text(align='left', dx=4, color=text).encode(text=alt.Text(f'{value}:Q', format=fmt))
-    neg = base.transform_filter(f"datum['{value}'] < 0").mark_text(align='left', dx=4, color=text_on_bar).encode(text=alt.Text(f'{value}:Q', format=fmt))
+    pos = base.transform_filter(f"datum['{value}'] >= 0").mark_text(align='left', dx=4, color=TEXT).encode(text=alt.Text(f'{value}:Q', format=fmt))
+    neg = base.transform_filter(f"datum['{value}'] < 0").mark_text(align='left', dx=4, color=TEXT_ON_BAR).encode(text=alt.Text(f'{value}:Q', format=fmt))
     return (bars + pos + neg).properties(height=46 * len(df))
 
 
@@ -330,9 +336,9 @@ def tradeoff_chart(comp):
         tooltip=[alt.Tooltip('Rule:N', title='Rule(s)'), alt.Tooltip('Mean wait (min):Q', format='.1f'),
                  alt.Tooltip('Profit:Q', format=',.0f', title='Profit (€)'), alt.Tooltip('Trips carried:Q', format=',.0f')],
     )
-    zero = alt.Chart(pd.DataFrame({'y': [0]})).mark_rule(color=neutral, strokeDash=[4, 4]).encode(y='y:Q')
-    above = base.transform_filter('datum.Above').mark_text(dy=-16, fontSize=12, color=text).encode(text='Rule:N')
-    below = base.transform_filter('!datum.Above').mark_text(dy=20, fontSize=12, color=text).encode(text='Rule:N')
+    zero = alt.Chart(pd.DataFrame({'y': [0]})).mark_rule(color=NEUTRAL, strokeDash=[4, 4]).encode(y='y:Q')
+    above = base.transform_filter('datum.Above').mark_text(dy=-16, fontSize=12, color=TEXT).encode(text='Rule:N')
+    below = base.transform_filter('!datum.Above').mark_text(dy=20, fontSize=12, color=TEXT).encode(text='Rule:N')
     return (zero + base.mark_point(size=140, filled=True, color='#6a4ce2', opacity=1) + above + below).properties(height=360)
 
 
@@ -344,17 +350,15 @@ def revenue_cost_bars(comp):
         x=alt.X('Amount:Q', title='€ per day'),
         tooltip=['Rule:N', alt.Tooltip('Kind:N', title=''), alt.Tooltip('Amount:Q', format=',.0f', title='€ per day')],
     )
-    bars = base.mark_bar(cornerRadiusEnd=4).encode(color=alt.Color('Kind:N', scale=rev_cost_scale, legend=alt.Legend(orient='top', title=None)))
-    labels = base.mark_text(align='left', dx=4, fontSize=11, color=text).encode(text=alt.Text('Amount:Q', format=',.0f'))
+    bars = base.mark_bar(cornerRadiusEnd=4).encode(color=alt.Color('Kind:N', scale=REV_COST_SCALE, legend=alt.Legend(orient='top', title=None)))
+    labels = base.mark_text(align='left', dx=4, fontSize=11, color=TEXT).encode(text=alt.Text('Amount:Q', format=',.0f'))
     return (bars + labels).properties(height=70 * len(comp))
 
 
 def waterfall(e: dict):
     """Average day: revenue, then each cost, then profit."""
-    steps = [('Revenue', e['Revenue'], 'Revenue'), ('Fixed cost', -e['Fixed cost'], 'Costs'),
-             ('Cabin trips', -e['Cabin trip cost'], 'Costs')]
-    if e['Stranded skier cost'] > 0:
-        steps.append(('Stranded skiers', -e['Stranded skier cost'], 'Costs'))
+    steps = [('Revenue', e['Revenue'], 'Money in'), ('Fixed cost', -e['Fixed cost'], 'Money out'),
+             ('Cabin trips', -e['Cabin trip cost'], 'Money out'), ('Wind delays', -e['Delay cost'], 'Money out')]
     rows, level = [], 0.0
     for name, delta, kind in steps:
         rows.append({'Step': name, 'start': level, 'end': level + delta, 'Amount': delta, 'Kind': kind})
@@ -366,10 +370,10 @@ def waterfall(e: dict):
     base = alt.Chart(df).encode(x=alt.X('Step:N', sort=None, title=None, axis=alt.Axis(labelAngle=0)))
     bars = base.mark_bar(cornerRadius=4, size=48).encode(
         y=alt.Y('start:Q', title='€ per day'), y2='end:Q',
-        color=alt.Color('Kind:N', scale=profit_cost_scale, legend=alt.Legend(orient='top', title=None)),
+        color=alt.Color('Kind:N', scale=MONEY_SCALE, legend=alt.Legend(orient='top', title=None)),
         tooltip=['Step:N', alt.Tooltip('Label:N', title='Amount')])
-    labels = base.mark_text(dy=-8, color=text).encode(y='top:Q', text='Label:N')
-    zero = alt.Chart(pd.DataFrame({'y': [0]})).mark_rule(color=neutral).encode(y='y:Q')
+    labels = base.mark_text(dy=-8, color=TEXT).encode(y='top:Q', text='Label:N')
+    zero = alt.Chart(pd.DataFrame({'y': [0]})).mark_rule(color=NEUTRAL).encode(y='y:Q')
     return (zero + bars + labels).properties(height=340)
 
 
@@ -386,7 +390,7 @@ def profit_histogram(runs):
         tooltip=['Profit band:N', 'Days:Q'])
     layers = [bars]
     if edges[0] <= 0 <= edges[-1]:  # Show break-even only when it falls inside the range of daily profits
-        layers.append(alt.Chart(pd.DataFrame({'x': [0]})).mark_rule(color=neutral, strokeDash=[4, 4]).encode(x='x:Q'))
+        layers.append(alt.Chart(pd.DataFrame({'x': [0]})).mark_rule(color=NEUTRAL, strokeDash=[4, 4]).encode(x='x:Q'))
     return alt.layer(*layers).properties(height=300)
 
 
@@ -394,14 +398,14 @@ def profit_histogram(runs):
 # Widget state: keep custom values when switching between Standard and Custom
 # =============================================================================
 
-for k, v in {**standard, **rule_defaults}.items():
+for k, v in {**STANDARD, **RULE_DEFAULTS}.items():
     if k not in st.session_state:
         st.session_state[k] = v
     st.session_state[k] = st.session_state[k]  # Keeps the value even while its widget is hidden
 
 
 def reset_custom():
-    for k, v in standard.items():
+    for k, v in STANDARD.items():
         st.session_state[k] = v
 
 
@@ -413,23 +417,21 @@ st.title("🚡 Vanoise Express simulator")
 st.markdown(
     "The **Vanoise Express** links **La Plagne** and **Les Arcs** with two cabins that cross at the same time, one from each side. "
     "This app simulates whole ski days to compare **departure rules** on the three things that matter: "
-    "**profitability**, **time skiers wait** and **skiers carried**.")
+    "**money made**, **time skiers wait** and **skiers carried**.")
 st.markdown("**How to use it:** ① pick the departure rules to compare, ② keep the standard scenario or set your own, ③ press **Run simulation**.")
 
 with st.expander("How the simulation works"):
     st.markdown(
         "- **Skiers arrive at random** at each station, at a steady average rate that rises during peak hours.\n"
-        "- Each day, new skiers receive unique IDs from a fresh daily pool: up to 50,000 at La Plagne and 10,000 at Les Arcs.\n"
         "- **Both cabins always leave together**, one from each station. The *departure rule* decides when.\n"
-        "- Once a departure rule determines how many skiers can board, that many IDs are randomly drawn from everyone waiting at the station. "
-        "During the final hour, only skiers arriving from the opposite side are eligible.\n"
-        "- **Skiers make random trips.** A skier spends a random amount of time on the other side, may cross several times, and then queues to go home. "
-        "During the final hour before closing, boarding draws include only skiers who came from the other side. Those still across at closing are **stranded**.\n"
+        "- **Who boards is drawn at random** among the skiers waiting when a cabin leaves. Each skier makes one crossing.\n"
         "- **Wind stops the lift.** While it is windy no cabin leaves, and queues build up.\n"
-        "- **Profit and costs:** the lift costs a fixed amount per day, plus a cost for each cabin trip. Wind has no direct cost. "
-        "Each new skier buys one weekly pass, counted once when they register.\n"
-        "- **Results are averages** over many independent simulated days. Every rule sees exactly the same skiers arriving "
-        "and the same weather, so the differences come from the rule alone.")
+        "- **Money:** each skier carried pays a fare. The lift costs a fixed amount per day, plus a cost for each cabin trip and for each wind stop. "
+        "Skiers still waiting when the lift closes pay nothing.\n"
+        "- **Skiers react to waiting.** The days form a season: the more skiers boarded quickly yesterday, the more come today, "
+        "and the more waited long, the fewer come. The change is small, limited per day and limited in total.\n"
+        "- **Results are averages** over the days of the season. Every rule faces the same random draws and the same weather, "
+        "so the differences come from the rule and from how skiers react to it.")
 
 # =============================================================================
 # Step 1: departure rules
@@ -437,26 +439,26 @@ with st.expander("How the simulation works"):
 
 st.header("① Departure rules")
 st.caption("Pick one rule to study it, or several to compare them side by side.")
-rules_picked = st.pills("Rules to simulate", queuing_disciplines, selection_mode='multi', key='rules',
-                        format_func=lambda r: rules[r]['name'], label_visibility='collapsed')
+rules_picked = st.pills("Rules to simulate", QUEUING_DISCIPLINES, selection_mode='multi', key='rules',
+                        format_func=lambda r: RULES[r]['name'], label_visibility='collapsed')
 
-cards = st.columns(len(queuing_disciplines))
-for col, r in zip(cards, queuing_disciplines):
+cards = st.columns(len(QUEUING_DISCIPLINES))
+for col, r in zip(cards, QUEUING_DISCIPLINES):
     with col.container(border=True, height='stretch'):
-        st.markdown(f"**{rules[r]['name']}**" + ("  ✅" if r in rules_picked else ""))
-        st.caption(rules[r]['how'])
-        st.markdown(f"<small>👍 {rules[r]['pros']}<br>👎 {rules[r]['cons']}</small>", unsafe_allow_html=True)
+        st.markdown(f"**{RULES[r]['name']}**" + ("  ✅" if r in rules_picked else ""))
+        st.caption(RULES[r]['how'])
+        st.markdown(f"<small>👍 {RULES[r]['pros']}<br>👎 {RULES[r]['cons']}</small>", unsafe_allow_html=True)
 
 needs_station = any('station' in r for r in rules_picked)
 needs_limit = any(r.endswith('_and_time') for r in rules_picked)
 if needs_station or needs_limit:
     c1, c2 = st.columns(2)
     if needs_station:
-        c1.radio("Station that decides departures", stations, format_func=station_labels.get, horizontal=True, key='queue_station',
+        c1.radio("Station that decides departures", STATIONS, format_func=STATION_LABELS.get, horizontal=True, key='queue_station',
                  help="For the 'one station' rules: the cabins leave when this station has a full cabin of skiers waiting. Standard: La Plagne.")
     if needs_limit:
         c2.number_input("Wait limit (minutes)", min_value=0.5, max_value=240.0, step=0.5, key='max_wait_min',
-                        help="For the '+ time limit' rules: the cabins leave after waiting this long, even if the queue is not full. Standard: 10 min.")
+                        help="For the '+ time limit' rules: the cabins leave after waiting this long, even if the queue is not full. Standard: 5 min, so that nobody waits more than one crossing plus 5 minutes.")
 
 # =============================================================================
 # Step 2: parameters
@@ -467,7 +469,7 @@ mode = st.radio("Parameter set", ['Standard', 'Custom'], horizontal=True, key='m
                 captions=['The reference scenario, ready to run', 'Set every parameter yourself'])
 
 if mode == 'Standard':
-    s = standard
+    s = STANDARD
     peaks_txt = ', '.join(f"{a:%H:%M}–{b:%H:%M}" for a, b in (s[f'peak_{i}'] for i in range(s['n_peaks'])))
     cols = st.columns(3)
     blocks = [
@@ -476,20 +478,23 @@ if mode == 'Standard':
             f"A crossing takes **{s['trip_min']:g} minutes**, so the cabins can leave at most every {s['trip_min']:g} minutes.",
             f"Open from **{s['opening'][0]:%H:%M} to {s['opening'][1]:%H:%M}**. Skiers start arriving 15 minutes before opening."]),
         ("⛷️ Skiers", [
-            f"**{s['lamb']:,} new skiers per hour** arrive at each station outside peak hours.",
+            f"**{s['lamb']:,} skiers per hour** arrive at each station outside peak hours (Poisson arrivals).",
             f"**{s['peak_lamb']:,} per hour** during peak hours: {peaks_txt}."]),
-        ("🔁 Return trips", [
-            "Each skier spends a random amount of time on the other side and may make multiple trips.",
-            "At each departure, IDs are randomly chosen after the number of seats to fill is known. In the final hour, only skiers who came from the other side are eligible."]),
         ("🌬️ Wind", [
             f"Wind stops the lift **{s['wind_share_pct']:g}% of the time**, for **{s['wind_duration_h']:g} hours** per episode on average.",
-            "Wind reduces the number of skiers served, but has no direct cost."]),
-        ("💶 Profit and costs", [
+            "So most days have no wind at all, and a windy day is costly."]),
+        ("💶 Money", [
+            f"Each skier carried pays **{s['fare']:g} €** for the crossing.",
             f"Running the lift costs **{euros(s['fixed_cost'])} per day**.",
             f"Each cabin trip costs **{euros(s['cabin_trip_cost'])}**, so a departure (one cabin from each station) costs {euros(2 * s['cabin_trip_cost'])}.",
-            f"Each newly registered skier contributes **{euros(s['pass_price'])}** in weekly-pass revenue, counted once on registration."]),
+            f"Each wind stop costs **{euros(s['delay_cost'])}**."]),
+        ("🔁 Skier reaction", [
+            f"Each day, the arrival rate at a station rises by **{s['up_pct']:g}%** for every 1% of yesterday's skiers who boarded within "
+            f"**{s['short_wait_min']:g} min**, and falls by **{s['down_pct']:g}%** for every 1% who waited more than **{s['long_wait_min']:g} min**.",
+            f"After adding the two, it moves by at most **+{s['max_rise_pct']:g}% / −{s['max_fall_pct']:g}% per day**, and stays between **−{s['floor_pct']:g}%** and **+{s['cap_pct']:g}%** of the day-1 rate "
+            "(normal and peak rates alike)."]),
         ("🎲 Simulation", [
-            f"**{s['n_runs']} simulated days** for each rule.",
+            f"A season of **{s['n_runs']} consecutive days** for each rule.",
             f"Random seed **{s['seed']}**: the same settings always give the same results."]),
     ]
     for i, (title, lines) in enumerate(blocks):
@@ -499,7 +504,7 @@ if mode == 'Standard':
 else:
     st.caption("Change any value below. Each one has an explanation: hover the ⓘ icon. Your values are kept if you switch back to Standard.")
     st.button("↺ Reset to the standard values", on_click=reset_custom)
-    t_lift, t_ski, t_ret, t_wind, t_profit, t_sim = st.tabs(["🚡 Lift and hours", "⛷️ Skiers", "🔁 Return trips", "🌬️ Wind", "💶 Profit and costs", "🎲 Simulation"])
+    t_lift, t_ski, t_react, t_wind, t_money, t_sim = st.tabs(["🚡 Lift and hours", "⛷️ Skiers", "🔁 Skier reaction", "🌬️ Wind", "💶 Money", "🎲 Simulation"])
     with t_lift:
         c1, c2 = st.columns(2)
         c1.number_input("Cabin capacity (skiers)", min_value=1, max_value=2000, step=10, key='seats',
@@ -509,20 +514,35 @@ else:
         st.slider("Opening hours", min_value=time(6, 0), max_value=time(21, 0), step=timedelta(minutes=15), format="HH:mm", key='opening',
                   help="First and last possible departure. Skiers start arriving 15 minutes before opening.")
     with t_ski:
-        st.caption("New skiers arrive at random at each station: these are average rates per station.")
+        st.caption("Skiers arrive at random at each station (Poisson arrivals): these are average rates per station.")
         c1, c2 = st.columns(2)
-        c1.number_input("New skiers per hour, outside peak hours", min_value=1, max_value=20000, step=50, key='lamb',
-                        help="Average number of new skiers arriving at each station per hour.")
-        c2.number_input("New skiers per hour, during peak hours", min_value=1, max_value=20000, step=50, key='peak_lamb',
+        c1.number_input("Skiers per hour, outside peak hours", min_value=1, max_value=20000, step=50, key='lamb',
+                        help="Average number of skiers arriving at each station per hour.")
+        c2.number_input("Skiers per hour, during peak hours", min_value=1, max_value=20000, step=50, key='peak_lamb',
                         help="Average arrival rate at each station during the peak periods below.")
-        st.number_input("Number of peak periods", min_value=0, max_value=max_peaks, step=1, key='n_peaks')
-        peak_cols = st.columns(max_peaks)
+        st.number_input("Number of peak periods", min_value=0, max_value=MAX_PEAKS, step=1, key='n_peaks')
+        peak_cols = st.columns(MAX_PEAKS)
         for i in range(st.session_state['n_peaks']):
             peak_cols[i].slider(f"Peak period {i + 1}", min_value=time(6, 0), max_value=time(21, 0), step=timedelta(minutes=15),
                                 format="HH:mm", key=f'peak_{i}')
-    with t_ret:
-        st.caption("Skiers spend random durations at the other station and may make more than one round trip.")
-        st.info("From 1 hour before closing, the lift carries only skiers already on the other side who are returning home.")
+    with t_react:
+        st.toggle("Skiers react to yesterday's waiting times", key='react',
+                  help="Off: every day of the season uses the arrival rates set on day 1.")
+        c1, c2, c3 = st.columns(3)
+        c1.number_input("Quick boarding: less than (minutes)", min_value=0.0, max_value=60.0, step=0.5, key='short_wait_min',
+                        help="Skiers who board within this time make the next day's arrival rate rise.")
+        c2.number_input("Long wait: more than (minutes)", min_value=0.0, max_value=240.0, step=1.0, key='long_wait_min',
+                        help="Skiers who wait longer than this, including those still waiting at closing, make the next day's arrival rate fall.")
+        c1.number_input("Rise per 1% of quick boardings (%)", min_value=0.0, max_value=10.0, step=0.05, format="%.2f", key='up_pct')
+        c2.number_input("Fall per 1% of long waits (%)", min_value=0.0, max_value=10.0, step=0.05, format="%.2f", key='down_pct',
+                        help="If 30% boarded quickly and 10% waited long, the rate changes by 30 × the rise value − 10 × this value.")
+        c3.empty()
+        c1.number_input("Largest rise in one day (%)", min_value=0.0, max_value=100.0, step=0.1, key='max_rise_pct',
+                        help="Applied after adding up the rise and the fall: smooths the growth from one day to the next.")
+        c2.number_input("Largest fall in one day (%)", min_value=0.0, max_value=100.0, step=0.1, key='max_fall_pct',
+                        help="Applied after adding up the rise and the fall: e.g. −0.6% + 0.2% = −0.4%, which stays as it is under a 0.5% limit.")
+        c1.number_input("Highest rate (% above day 1)", min_value=0.0, max_value=1000.0, step=1.0, key='cap_pct')
+        c2.number_input("Lowest rate (% below day 1)", min_value=0.0, max_value=99.0, step=1.0, key='floor_pct')
     with t_wind:
         st.caption("While it is windy the lift is stopped: no cabin leaves, and the queues build up.")
         c1, c2 = st.columns(2)
@@ -536,20 +556,21 @@ else:
             st.caption(f"So calm spells last about {calm:,.0f} hours on average: during an "
                        f"{hours(st.session_state['opening'][1]) - hours(st.session_state['opening'][0]):g}-hour day, "
                        f"the wind stops the lift on roughly {min(100, 100 * (share / 100 + (hours(st.session_state['opening'][1]) - hours(st.session_state['opening'][0])) / (calm + dur))):.1f}% of days.")
-    with t_profit:
+    with t_money:
         c1, c2, c3 = st.columns(3)
         c1.number_input("Fixed cost per day (€)", min_value=0, max_value=10_000_000, step=500, key='fixed_cost',
                         help="Staff, maintenance, energy base load... paid every day whatever happens.")
         c2.number_input("Cost per cabin trip (€)", min_value=0, max_value=100_000, step=50, key='cabin_trip_cost',
                         help="Cost of one cabin crossing. Each departure sends one cabin from each station, so it costs twice this.")
-        c3.number_input("Weekly pass revenue per new skier (€)", min_value=0.0, max_value=10_000.0, step=1.0, key='pass_price',
-                        help="Count one weekly pass when a new skier registers; additional trips by the same skier add no revenue.")
-        c1.number_input("Cost per stranded skier (€)", min_value=0, max_value=10_000, step=10, key='stranded_cost',
-                        help="Optional: what it costs to bring back a skier stuck on the wrong side at closing (a taxi or bus by road). Standard: 0 €.")
+        c3.number_input("Cost per wind stop (€)", min_value=0, max_value=1_000_000, step=100, key='delay_cost',
+                        help="Cost of each stop caused by wind (restart checks, staff, refunds...).")
+        c1.number_input("Fare per crossing (€)", min_value=0.0, max_value=1_000.0, step=1.0, key='fare',
+                        help="What each skier carried pays for one crossing. Skiers still waiting at closing pay nothing.")
     with t_sim:
         c1, c2 = st.columns(2)
-        c1.slider("Simulated days per rule", min_value=1, max_value=300, key='n_runs',
-                  help="Each day is simulated independently. More days give steadier averages but take longer (about 0.15 s per day and rule).")
+        c1.slider("Days in the season", min_value=1, max_value=300, key='n_runs',
+                  help="Consecutive days: with skier reaction on, each day's arrival rate depends on the day before. "
+                       "Longer seasons take longer (about 0.1 s per day and rule).")
         c2.number_input("Random seed", min_value=0, max_value=10**9, step=1, key='seed',
                         help="The same seed and settings always give the same results. Change it to see other random days.")
 
@@ -557,7 +578,7 @@ else:
 # Resolve settings and run
 # =============================================================================
 
-src = standard if mode == 'Standard' else {k: st.session_state[k] for k in standard}
+src = STANDARD if mode == 'Standard' else {k: st.session_state[k] for k in STANDARD}
 open_h, close_h = hours(src['opening'][0]), hours(src['opening'][1])
 peaks = [(hours(a), hours(b)) for a, b in (src[f'peak_{i}'] for i in range(src['n_peaks']))]
 
@@ -574,19 +595,22 @@ params = {
     'peak_hours': peaks or None, 'peak_lamb': float(src['peak_lamb']) if peaks else None,
     'malfunction_args': wind_rates(src['wind_share_pct'], src['wind_duration_h']) if src['wind_share_pct'] > 0 else None,
     'max_wait': st.session_state['max_wait_min'] / 60, 'queue_station': st.session_state['queue_station'],
-    'return_trips': True, 'closing_return_window': 1.0,
 }
-economics = {
-    'fixed_cost': float(src['fixed_cost']), 'cost_per_cabin_trip': float(src['cabin_trip_cost']),
-    'revenue_per_registration': float(src['pass_price']), 'cost_per_stranded': float(src['stranded_cost']),
+money = {
+    'fixed_cost': float(src['fixed_cost']), 'cost_per_cabin_trip': float(src['cabin_trip_cost']), 'cost_per_delay': float(src['delay_cost']),
+    'fare': float(src['fare']),
 }
-config = {'params': params, 'economics': economics, 'rules': [r for r in queuing_disciplines if r in rules_picked],
-          'n_runs': int(src['n_runs']), 'seed': int(src['seed'])}
+reaction = tuple(sorted({
+    'short_wait': src['short_wait_min'] / 60, 'long_wait': src['long_wait_min'] / 60, 'up_per_pct': src['up_pct'], 'down_per_pct': src['down_pct'],  # % per % of skiers: shares are fractions, so 0.1 × 0.30 = +3%
+    'max_daily_rise': src['max_rise_pct'] / 100, 'max_daily_fall': src['max_fall_pct'] / 100, 'cap': 1 + src['cap_pct'] / 100, 'floor': 1 - src['floor_pct'] / 100,
+}.items())) if src['react'] else None
+config = {'params': params, 'money': money, 'rules': [r for r in QUEUING_DISCIPLINES if r in rules_picked],
+          'n_runs': int(src['n_runs']), 'seed': int(src['seed']), 'reaction': reaction}
 
 st.header("③ Run")
 n_sims = len(config['rules']) * config['n_runs']
 st.caption(f"{len(config['rules'])} rule{'s' if len(config['rules']) != 1 else ''} × {config['n_runs']} days = {n_sims} simulated days "
-           f"(about {max(1, round(n_sims * 0.15))} s the first time, instant if you run the same settings again).")
+           f"(about {max(1, round(n_sims * 0.1))} s the first time, instant if you run the same settings again).")
 if st.button("▶ Run simulation", type='primary', disabled=bool(errors)):
     st.session_state['config'] = config
 for e in errors:
@@ -600,13 +624,13 @@ cfg = st.session_state['config']
 if cfg != config:
     st.warning("The settings changed since the last run. The results below are for the previous settings: press **Run simulation** to update them.")
 
-p, economics, n_runs = cfg['params'], cfg['economics'], cfg['n_runs']
+p, pm, n_runs = cfg['params'], cfg['money'], cfg['n_runs']
 results = {}
 progress = st.progress(0.0, text="Simulating...")
 for j, r in enumerate(cfg['rules']):
-    progress.progress(j / len(cfg['rules']), text=f"Simulating {n_runs} days with the '{rules[r]['name']}' rule...")
-    res = simulate(rule_params(p, r), r, n_runs, cfg['seed'])
-    results[r] = {**res, 'runs': with_economics(res['runs'], economics)}
+    progress.progress(j / len(cfg['rules']), text=f"Simulating {n_runs} days with the '{RULES[r]['name']}' rule...")
+    res = simulate(rule_params(p, r), r, n_runs, cfg['seed'], cfg['reaction'])
+    results[r] = {**res, 'runs': with_money(res['runs'], pm)}
 progress.empty()
 
 # =============================================================================
@@ -615,12 +639,13 @@ progress.empty()
 
 st.divider()
 st.header("Results")
-st.caption(f"Averages over {n_runs} simulated day{'s' if n_runs > 1 else ''} per rule. Hover any chart for exact values.")
+st.caption(f"Averages over a season of {n_runs} day{'s' if n_runs > 1 else ''} per rule. Hover any chart for exact values.")
 
 comp = pd.DataFrame([{
-    'Rule': rules[r]['name'], 'rule': r,
+    'Rule': RULES[r]['name'], 'rule': r,
     **results[r]['runs'][['Profit', 'Revenue', 'Total cost', 'Mean wait (min)', '90th pct wait (min)', 'Share waiting over 15 min',
-                          'Trips carried', 'Round trips', 'New skiers registered', 'Stranded', 'Never carried', 'Departures', 'Average cabin fill']].mean().to_dict(),
+                          'Trips carried', 'Never carried', 'Departures', 'Average cabin fill']].mean().to_dict(),
+    'Arrival rate at the end (% of day 1)': results[r]['runs']['Arrival rate (% of day 1)'].iloc[-1],
 } for r in cfg['rules']])
 
 if len(cfg['rules']) > 1:
@@ -643,17 +668,24 @@ if len(cfg['rules']) > 1:
     with c3:
         st.markdown("**Trips carried per day**")
         st.altair_chart(compare_bars(comp, 'Trips carried', 'Trips', ',.0f', 'max'), width='stretch')
-    st.caption("Green marks the best rule on each measure. A skier who goes and comes back counts as two trips.")
+    st.caption("Green marks the best rule on each measure.")
+
+    if cfg['reaction'] and n_runs > 1:
+        st.markdown("**Arrival rate over the season (% of the day-1 rate, both stations)**")
+        season = pd.concat([results[r]['runs'][['Day', 'Arrival rate (% of day 1)']].assign(Rule=RULES[r]['name']) for r in cfg['rules']])
+        st.altair_chart(line_chart(season, 'Day', 'Arrival rate (% of day 1)', 'Day of the season', '% of day 1', color='Rule', scale=alt.Scale(),
+                                   x_axis=alt.Axis(tickMinStep=1, format='d'), tooltip_x=alt.Tooltip('Day:Q'), y_format='.1f', height=300), width='stretch')
+        st.caption("Rules that keep waits short attract more skiers, up to the cap; rules with long waits lose skiers.")
 
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown("**The trade-off: profitability against waiting**")
+        st.markdown("**The trade-off: money against waiting**")
         st.altair_chart(tradeoff_chart(comp), width='stretch')
         st.caption("Each point is a rule. Up means more profit, left means shorter waits: the best rules sit top left. The dashed line is break-even.")
     with c2:
         st.markdown("**Revenue and costs per day**")
         st.altair_chart(revenue_cost_bars(comp), width='stretch')
-        st.caption("Revenue grows with newly registered skiers. Costs grow mostly with the number of departures.")
+        st.caption("Revenue grows with the skiers carried. Costs grow mostly with the number of departures.")
 
     with st.expander("Comparison table"):
         st.dataframe(comp.drop(columns='rule'), hide_index=True, width='stretch', column_config={
@@ -664,12 +696,10 @@ if len(cfg['rules']) > 1:
             '90th pct wait (min)': st.column_config.NumberColumn("90% wait less than (min)", format="%.1f"),
             'Share waiting over 15 min': st.column_config.NumberColumn("Waiting over 15 min", format="percent"),
             'Trips carried': st.column_config.NumberColumn(format="%.0f"),
-            'Round trips': st.column_config.NumberColumn(format="%.0f"),
-            'New skiers registered': st.column_config.NumberColumn(format="%.0f"),
-            'Stranded': st.column_config.NumberColumn("Stranded at closing", format="%.0f"),
-            'Never carried': st.column_config.NumberColumn(format="%.0f"),
+            'Never carried': st.column_config.NumberColumn("Still waiting at closing", format="%.0f"),
             'Departures': st.column_config.NumberColumn(format="%.0f"),
             'Average cabin fill': st.column_config.NumberColumn(format="percent"),
+            'Arrival rate at the end (% of day 1)': st.column_config.NumberColumn(format="%.1f"),
         })
         st.download_button("Download the comparison (CSV)", comp.drop(columns='rule').to_csv(index=False), file_name="vanoise_comparison.csv", mime="text/csv")
 
@@ -679,16 +709,16 @@ if len(cfg['rules']) > 1:
 
 st.subheader("One rule in detail")
 if len(cfg['rules']) > 1:
-    rule = st.selectbox("Rule to look at", cfg['rules'], format_func=lambda r: rules[r]['name'])
+    rule = st.selectbox("Rule to look at", cfg['rules'], format_func=lambda r: RULES[r]['name'])
 else:
     rule = cfg['rules'][0]
 res, runs = results[rule], results[rule]['runs']
 settings = []
 if 'station' in rule:
-    settings.append(f"deciding station: {station_labels[p['queue_station']]}")
+    settings.append(f"deciding station: {STATION_LABELS[p['queue_station']]}")
 if rule.endswith('_and_time'):
     settings.append(f"wait limit: {p['max_wait'] * 60:g} min")
-st.caption(f"**{rules[rule]['name']}**: {rules[rule]['how']}" + (f" ({', '.join(settings)})" if settings else ""))
+st.caption(f"**{RULES[rule]['name']}**: {RULES[rule]['how']}" + (f" ({', '.join(settings)})" if settings else ""))
 
 
 def day_range(col, fmt):
@@ -702,38 +732,35 @@ k[0].metric("💶 Profit per day", euros(m['Profit']), border=True,
 k[1].metric("⏱️ Mean wait in the queue", f"{m['Mean wait (min)']:.1f} min", border=True,
             help="Average time between reaching the station and boarding, over all trips. " + (day_range('Mean wait (min)', lambda v: f'{v:.1f} min') or ''))
 k[2].metric("⛷️ Trips carried per day", f"{m['Trips carried']:,.0f}", border=True,
-            help="Every crossing counts: a skier who goes and comes back counts twice. " + (day_range('Trips carried', lambda v: f'{v:,.0f}') or ''))
-k[3].metric("🆕 New skiers registered", f"{m['New skiers registered']:,.0f}", border=True,
-            help="Each unique skier ID is registered once per simulated day, even if that skier makes several trips.")
+            help="Skiers who crossed, from both stations. Each one pays the fare. " + (day_range('Trips carried', lambda v: f'{v:,.0f}') or ''))
+k[3].metric("⌛ Still waiting at closing", f"{m['Never carried']:,.0f}", border=True,
+            help="Skiers in the queue when the lift closed: they never crossed and paid nothing.")
 k = st.columns(4)
 k[0].metric("Revenue per day", euros(m['Revenue']), border=True)
 k[1].metric("Costs per day", euros(m['Total cost']), border=True,
-            help=f"Fixed {euros(m['Fixed cost'])} + cabin trips {euros(m['Cabin trip cost'])}; wind delays have no direct cost"
-                 + (f" + stranded skiers {euros(m['Stranded skier cost'])}" if m['Stranded skier cost'] > 0 else "") + ".")
-k[2].metric("🧍 Stranded at closing", f"{m['Stranded']:,.0f}", border=True,
-            help="Skiers who crossed but were still on the wrong side when the lift closed.")
+            help=f"Fixed {euros(m['Fixed cost'])} + cabin trips {euros(m['Cabin trip cost'])} + wind {euros(m['Delay cost'])}.")
+k[2].metric("Departures per day", f"{m['Departures']:,.0f}", border=True,
+            help="Each departure sends one cabin from each station.")
 k[3].metric("Average cabin fill", f"{m['Average cabin fill']:.0%}", border=True,
             help="How full the cabins are when they leave, over both stations.")
 
 windy_days = runs.loc[runs['Wind downtime (min)'] > 0, 'Day'].tolist()
-tabs = st.tabs(["💶 Profit and costs", "⏱️ Waiting", "👥 Queues", "🔁 Skier flows", "📅 One day, departure by departure", "🏔️ Per station", "📄 Data"])
+tabs = st.tabs(["💶 Money", "⏱️ Waiting", "👥 Queues", "🎿 Arrivals", "📅 One day, departure by departure", "🏔️ Per station", "📄 Data"])
 
 with tabs[0]:
     c1, c2 = st.columns([3, 2])
     with c1:
-        st.markdown("**Where costs go on an average day**")
-        st.altair_chart(waterfall({key: m[key] for key in ['Revenue', 'Fixed cost', 'Cabin trip cost', 'Stranded skier cost']}), width='stretch')
+        st.markdown("**Where the money goes on an average day**")
+        st.altair_chart(waterfall({key: m[key] for key in ['Revenue', 'Fixed cost', 'Cabin trip cost', 'Delay cost']}), width='stretch')
         st.caption("Start from the revenue, take away each cost: what is left is the profit.")
     with c2:
         st.markdown("**Profit from one day to the next**")
         st.altair_chart(profit_histogram(runs), width='stretch')
         st.caption("Each bar counts the days with a profit in that band. The dashed line, when it is in range, is break-even. Windy days sit on the left.")
-    revenue_per_registration = economics['revenue_per_registration']
-    break_even = m['Total cost'] / revenue_per_registration if revenue_per_registration > 0 else float('inf')
+    break_even = m['Total cost'] / pm['fare'] if pm['fare'] > 0 else float('inf')
     c1, c2, c3 = st.columns(3)
-    c1.metric("New registrations needed to break even", f"{break_even:,.0f}",
-              f"{m['New skiers registered'] - break_even:+,.0f} vs actual", border=True,
-              help="Total cost per day ÷ revenue per newly registered skier. A positive difference means the rule is profitable.")
+    c1.metric("Skiers needed to break even", f"{break_even:,.0f}", f"{m['Trips carried'] - break_even:+,.0f} vs actual", border=True,
+              help="Total cost per day ÷ fare. A positive difference means the rule makes money.")
     c2.metric("Cost per trip carried", f"{m['Total cost'] / max(1, m['Trips carried']):.2f} €", border=True)
     c3.metric("Profit per departure", euros(m['Profit'] / max(1, m['Departures'])), border=True,
               help=f"{m['Departures']:.0f} departures per day on average.")
@@ -765,20 +792,18 @@ with tabs[2]:
 
 with tabs[3]:
     st.markdown("**Skiers reaching each station, per hour**")
+    st.altair_chart(line_chart(res['flows'], 'hour', 'Skiers per hour', 'Time of day', 'Skiers per hour',
+                               bands=[bands_layer(peak_df, 'Time of day', 'Peak hours')], y_format=',.0f'), width='stretch')
+    st.caption("Average over all simulated days, in 15-minute steps. Grey bands are peak hours.")
+    if n_runs > 1:
+        st.markdown("**Arrival rate day by day (% of the day-1 rate)**")
+        st.altair_chart(line_chart(res['demand'], 'Day', 'Arrival rate (% of day 1)', 'Day of the season', '% of day 1',
+                                   x_axis=alt.Axis(tickMinStep=1, format='d'), tooltip_x=alt.Tooltip('Day:Q'), y_format='.1f', height=280), width='stretch')
+        st.caption("Each day's rate comes from the waiting times of the day before." if cfg['reaction'] else "Skier reaction is off: the rate stays at its day-1 value.")
     c1, c2 = st.columns(2)
-    for col, s in zip((c1, c2), stations):
-        with col:
-            st.markdown(f"*{station_labels[s]}*")
-            st.altair_chart(line_chart(res['flows'].loc[res['flows'].Station == station_labels[s]], 'hour', 'Skiers per hour', 'Time of day',
-                                       'Skiers per hour', color='Trip', scale=trip_scale, y_format=',.0f', height=280), width='stretch')
-    st.caption("*Going out*: new skiers starting from this station. *Coming back*: skiers who came from the other side and now go home. "
-               "The afternoon rush of skiers coming back is what fills the end of the day.")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("✅ Went and came back", f"{m['Round trips']:,.0f}", border=True)
-    c2.metric("🧍 Stranded on the other side", f"{m['Stranded']:,.0f}", border=True,
-              help="Crossed, but could not get a cabin back before closing.")
-    c3.metric("⌛ Never got on", f"{m['Never carried']:,.0f}", border=True,
-              help="New skiers still in the queue at closing: they never crossed.")
+    c1.metric("✅ Carried", f"{m['Trips carried']:,.0f}", border=True)
+    c2.metric("⌛ Still waiting at closing", f"{m['Never carried']:,.0f}", border=True,
+              help="Skiers in the queue when the lift closed: they never crossed.")
 
 with tabs[4]:
     if n_runs > 1:
@@ -810,11 +835,10 @@ with tabs[4]:
 
 with tabs[5]:
     st.markdown("**Each station on an average day**")
-    per_station = res['stations'].groupby('Station', as_index=False)[['Mean wait (min)', 'Trips carried', 'Skiers who came back here', 'Average cabin fill']].mean()
+    per_station = res['stations'].groupby('Station', as_index=False)[['Mean wait (min)', 'Trips carried', 'Average cabin fill']].mean()
     st.dataframe(per_station, hide_index=True, width='stretch', column_config={
         'Mean wait (min)': st.column_config.NumberColumn(format="%.1f"),
         'Trips carried': st.column_config.NumberColumn("Trips leaving from here", format="%.0f"),
-        'Skiers who came back here': st.column_config.NumberColumn("Of which skiers going home", format="%.0f"),
         'Average cabin fill': st.column_config.NumberColumn(format="percent"),
     })
     st.markdown("**How full the cabins leave**")
@@ -829,11 +853,14 @@ with tabs[6]:
         'Share waiting over 15 min': st.column_config.NumberColumn(format="percent"),
         'Average cabin fill': st.column_config.NumberColumn(format="percent"),
         'Wind downtime (min)': st.column_config.NumberColumn(format="%.0f"),
+        'Arrival rate (% of day 1)': st.column_config.NumberColumn(format="%.1f"),
+        'Short waits': st.column_config.NumberColumn("Boarded quickly", format="percent"),
+        'Long waits': st.column_config.NumberColumn("Waited long", format="percent"),
         **{c: st.column_config.NumberColumn(f"{c} (€)", format="%.0f") for c in
-           ['Revenue', 'Fixed cost', 'Cabin trip cost', 'Delay cost', 'Stranded skier cost', 'Total cost', 'Profit']},
+           ['Revenue', 'Fixed cost', 'Cabin trip cost', 'Delay cost', 'Total cost', 'Profit']},
     })
     st.download_button("Download as CSV", runs.to_csv(index=False), file_name=f"vanoise_{rule}_{n_runs}days.csv", mime="text/csv")
 
 st.divider()
-st.caption("Ideas to go further: add a cost for waiting (skiers who wait too long may not renew their pass), "
-           "add a bus for stranded skiers, or test a bigger cabin or a faster crossing in the custom parameters.")
+st.caption("Ideas to go further: make waiting cost money (skiers who wait too long may give up and not pay), "
+           "or test a bigger cabin or a faster crossing in the custom parameters.")
